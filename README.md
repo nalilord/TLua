@@ -158,9 +158,29 @@ end;
 
 ## Threading
 
-Create, use, and free each `TLua` instance on one OS thread. Its `TLuaThread` coroutines, stacks, and Delphi wrapper objects share that ownership. Create independent `TLua` instances on separate workers for parallel execution. Queue work to the owning thread when several threads need the same state, and apply the same ownership rule to pointers and objects returned by the API.
+A `TLua` state can be used by different OS threads. TLua serializes individual operations using one lock per state, shared with its coroutines and wrapper objects. Independent states can execute in parallel.
 
-Closing a state invalidates its coroutine wrappers and cached coroutine stacks. You can free a detached `TLuaThread` wrapper after its owner closes. Registered Delphi callbacks run synchronously on the Lua owner's thread. Keep their Delphi targets alive through state shutdown, and synchronize application objects that several worker callbacks share. A volatile view of an externally owned raw state supports raw Lua operations. Managed callback registration requires a state owned by `TLua`.
+Use `AcquireLock` to hold the state across a sequence of operations, such as pushing arguments, calling a function, and reading its results. Hold the same lock while using the raw `lua_State` pointer, a borrowed `ScriptSource`, or mutable callback and binding properties. Acquire and release the scope on the same thread. An existing application lock works too when every path to the state holds it. If code needs several state locks, acquire them in a consistent order.
+
+```pascal
+Guard := LuaState.AcquireLock;
+try
+  Func.Args.Clear;
+  Func.Args.PushStr('Delphi');
+  if Func.Execute then
+    Value := Func.Results[0].AsStr;
+finally
+  Guard := nil;
+end;
+```
+
+A callback can call TLua again on its current thread. Waiting inside that callback for a worker that needs the same state will deadlock. Finish the callback before waiting for that worker.
+
+`TLuaValue.Assign` preserves the destination runtime. Booleans, numbers, strings, nil, unset values, and light userdata can be copied between independent runtimes. Light userdata copies the pointer and the application owns its lifetime. Tables, functions, full userdata, and coroutines can be shared within one runtime. Each assigned value owns its Delphi wrappers. A scalar transfer reads a snapshot under the source lock, then applies it under the destination lock. If a callback or explicit scope already holds a lock and the transfer would have to wait for another runtime, it raises `ELuaThreadError`. Perform that transfer after releasing the outer scope.
+
+`TLua.Volatile` and `TLua.Acquire` share the runtime lock across views of an externally owned state and its coroutines. The host must keep the raw state and any borrowed coroutine alive through the last use of the view, coordinate raw Lua calls with the same lock, and release borrowed views before closing their runtime.
+
+Finish all work on a state before freeing it. Closing it invalidates its coroutines and their cached stacks. You can free a detached `TLuaThread` after its state closes. Callbacks run synchronously on the thread executing Lua. Keep their Delphi targets alive through shutdown and synchronize application objects shared by callbacks. Managed callback registration requires a state owned by `TLua`.
 
 ## API Notes
 

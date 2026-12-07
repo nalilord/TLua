@@ -39,12 +39,22 @@ type
     procedure Execute; override;
   end;
 
-  TForeignLuaWorker = class(TThread)
+  TAssignmentWorker = class(TThread)
+  public
+    Source, Dest: TLuaValue;
+    Ready, StartGate: TEvent;
+    Busy: Boolean;
+    procedure Execute; override;
+  end;
+
+  TSharedLuaWorker = class(TThread)
   public
     LuaState: TLua;
     LuaStack: TLuaStack;
     Coroutine: TLuaThread;
-    RejectedCalls: Integer;
+    StartGate: TEvent;
+    Iterations: Integer;
+    DestroyState: Boolean;
   protected
     procedure Execute; override;
   end;
@@ -81,6 +91,7 @@ type
     procedure SumFunction(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure ReturnNil(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure RaiseInCallback(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+    procedure SharedStateDelta(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure LibraryJoin(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure LibraryJoinReplacement(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure FreeRunningLibrary(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
@@ -102,7 +113,11 @@ type
     procedure TestTables;
     procedure TestLibraries;
     procedure TestThreads;
-    procedure TestThreadOwnership;
+    procedure TestSharedStateAccess;
+    procedure TestValueAssignment;
+    procedure TestExternalViews;
+    procedure TestConcurrentAssignment;
+    procedure RejectNativeShutdown(Sender: TLua; Clazz: TLuaClass; Method: TLuaClassMethod; Args: TLuaArgs; Results: TLuaResults);
     procedure TestIndependentReferences;
     procedure TestMultibyteScriptText;
     procedure TestErrorHandling;
@@ -191,31 +206,70 @@ begin
   end;
 end;
 
-procedure TForeignLuaWorker.Execute;
+procedure TAssignmentWorker.Execute;
+var
+  Guard: IInterface;
+  I: Integer;
 begin
+  Guard:=Dest.Lua.AcquireLock;
   try
-    LuaState.ExecuteDirect('unexpected = true');
-  except
-    on ELuaThreadError do Inc(RejectedCalls);
+    Ready.SetEvent;
+    if StartGate.WaitFor(10000) <> wrSignaled then
+      raise ETestFailure.Create('Concurrent assignments did not start.');
+    try
+      Dest.Assign(Source);
+    except
+      on ELuaThreadError do Busy:=True;
+    end;
+  finally
+    Guard:=nil;
+  end;
+  for I:=1 to 100 do
+    Dest.Assign(Source);
+end;
+
+procedure TSharedLuaWorker.Execute;
+var
+  I: Integer;
+  Access, Nested: IInterface;
+begin
+  if DestroyState then
+  begin
+    FreeAndNil(LuaState);
+    Exit;
   end;
 
-  try
-    LuaStack.PushInteger(42);
-  except
-    on ELuaThreadError do Inc(RejectedCalls);
-  end;
+  if StartGate.WaitFor(10000) <> wrSignaled then
+    raise ETestFailure.Create('The Lua workers did not start.');
 
-  try
-    Coroutine.Execute('unexpected = true');
-  except
-    on ELuaThreadError do Inc(RejectedCalls);
-  end;
+  for I:=1 to Iterations do
+  begin
+    if NOT LuaState.ExecuteDirect('hits = hits + shared_delta()') then
+      raise ETestFailure.Create('A worker could not execute a script on the shared state.');
 
-  try
-    LuaState.Free;
-    LuaState:=nil;
-  except
-    on ELuaThreadError do Inc(RejectedCalls);
+    if NOT TLuaClassBlueprint.IsRegistered(LuaState, 'math') OR TLuaClassBlueprint.IsRegistered(LuaState, 'hits') then
+      raise ETestFailure.Create('Concurrent global lookups read the wrong stack slot.');
+
+    Access:=LuaState.AcquireLock;
+    try
+      Nested:=LuaState.AcquireLock;
+      Access:=nil;
+      try
+        LuaStack.PushInteger(I);
+        try
+          if NOT Coroutine.Execute('coroutine_hits = coroutine_hits + 1') then
+            raise ETestFailure.Create('A worker could not execute the shared coroutine.');
+          if LuaStack.ToInteger(-1) <> I then
+            raise ETestFailure.Create('Another caller changed the stack during a locked transaction.');
+        finally
+          LuaStack.Pop;
+        end;
+      finally
+        Nested:=nil;
+      end;
+    finally
+      Access:=nil;
+    end;
   end;
 end;
 
@@ -299,6 +353,11 @@ procedure TLuaRegressionSuite.RaiseInCallback(Sender: TLua; Args: TLuaArgs; Resu
 begin
   Results.PushInt(17);
   raise Exception.Create(CallbackFailurePrefix + StringOfChar('x', CallbackFailureTailLength));
+end;
+
+procedure TLuaRegressionSuite.SharedStateDelta(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+begin
+  Results.PushInt(1);
 end;
 
 procedure TLuaRegressionSuite.LibraryJoin(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
@@ -723,42 +782,73 @@ begin
   end;
 end;
 
-procedure TLuaRegressionSuite.TestThreadOwnership;
+procedure TLuaRegressionSuite.TestSharedStateAccess;
+const
+  WorkerCount = 8;
+  IterationsPerWorker = 200;
 var
   LuaState: TLua;
   Coroutine: TLuaThread;
-  CoroutineStack: TLuaStack;
-  Worker: TForeignLuaWorker;
+  LuaStack, CoroutineStack: TLuaStack;
+  Workers: Array[1..WorkerCount] of TSharedLuaWorker;
+  Worker: TSharedLuaWorker;
+  StartGate: TEvent;
+  I: Integer;
 begin
-  LuaState:=TLua.Create;
+  FillChar(Workers, SizeOf(Workers), 0);
+  LuaState:=nil;
   Coroutine:=nil;
+  StartGate:=TEvent.Create(nil, True, False, '');
   try
+    LuaState:=TLua.Create;
+    LuaStack:=LuaState.Stack;
     Coroutine:=LuaState.NewThread;
     CoroutineStack:=Coroutine.Stack;
-    Worker:=TForeignLuaWorker.Create(True);
-    try
-      Worker.LuaState:=LuaState;
-      Worker.LuaStack:=LuaState.Stack;
-      Worker.Coroutine:=Coroutine;
-      Worker.Start;
+    LuaState.RegisterMethod('shared_delta', SharedStateDelta);
+    LuaState.RegisterMethod('fail_before_workers', RaiseInCallback);
+    AssertTrue(LuaState.ExecuteDirect('hits = 0; coroutine_hits = 0'), 'The shared state should initialize.');
+    AssertTrue(NOT LuaState.ExecuteDirect('fail_before_workers()'), 'A failed callback must release the state lock.');
+
+    for I:=Low(Workers) to High(Workers) do
+    begin
+      Workers[I]:=TSharedLuaWorker.Create(True);
+      Workers[I].LuaState:=LuaState;
+      Workers[I].LuaStack:=LuaStack;
+      Workers[I].Coroutine:=Coroutine;
+      Workers[I].StartGate:=StartGate;
+      Workers[I].Iterations:=IterationsPerWorker;
+      Workers[I].Start;
+    end;
+    StartGate.SetEvent;
+
+    for Worker in Workers do
       Worker.WaitFor;
-      LuaState:=Worker.LuaState;
+    for Worker in Workers do
       if Assigned(Worker.FatalException) then
         raise ETestFailure.Create(Exception(Worker.FatalException).Message);
 
-      AssertEqual(4, Worker.RejectedCalls, 'Calls into a state from another OS thread must be rejected.');
-    finally
-      Worker.Free;
-    end;
-
-    AssertTrue(Coroutine.Execute('return 42'), 'The coroutine should still work on its owner thread.');
+    AssertEqual(WorkerCount * IterationsPerWorker, VarAsType(LuaState.Globals['hits'], varInt64), 'Shared script calls should serialize.');
+    AssertEqual(WorkerCount * IterationsPerWorker, VarAsType(LuaState.Globals['coroutine_hits'], varInt64), 'Coroutines must share the root state lock.');
+    AssertEqual(0, LuaStack.Top, 'Locked stack transactions should leave the stack balanced.');
 
     lua_pushlightuserdata(LuaState.State, LuaState);
     lua_pushcclosure(LuaState.State, RejectClosingActiveState, 1);
     lua_setglobal(LuaState.State, 'reject_close');
     AssertTrue(LuaState.ExecuteDirect('assert(reject_close())'), 'An executing Lua state should reject reentrant shutdown.');
 
-    FreeAndNil(LuaState);
+    Worker:=TSharedLuaWorker.Create(True);
+    try
+      Worker.LuaState:=LuaState;
+      Worker.DestroyState:=True;
+      Worker.Start;
+      Worker.WaitFor;
+      LuaState:=Worker.LuaState;
+      if Assigned(Worker.FatalException) then
+        raise ETestFailure.Create(Exception(Worker.FatalException).Message);
+    finally
+      Worker.Free;
+    end;
+
     try
       Coroutine.Execute('return 42');
       AssertTrue(False, 'A coroutine must be unusable after closing its owner.');
@@ -773,8 +863,213 @@ begin
       on ELuaThreadError do ;
     end;
   finally
+    StartGate.SetEvent;
+    for Worker in Workers do
+      Worker.Free;
     Coroutine.Free;
     LuaState.Free;
+    StartGate.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestValueAssignment;
+var
+  Source, Dest: TLua;
+  SourceValue, DestValue, TableValue, FuncValue, ThreadValue: TLuaValue;
+  Fetch: TLuaFunction;
+begin
+  Source:=TLua.Create;
+  try
+    Dest:=TLua.Create;
+    try
+      SourceValue:=Source.NewValue('before');
+      DestValue:=Dest.NewValue(0);
+      DestValue.Assign(SourceValue);
+      SourceValue.AsStr:='after';
+      AssertTrue(DestValue.Lua = Dest, 'Assignment must keep the original destination runtime.');
+      AssertEqual('before', DestValue.AsStr, 'Scalar assignments must be independent.');
+      SourceValue.AsPtr:=nil;
+      DestValue.Assign(SourceValue);
+      AssertTrue(DestValue.IsPtr AND (DestValue.AsPtr = nil), 'A null light userdata must retain its type across runtimes.');
+      SourceValue.SetNil;
+      DestValue.Assign(SourceValue);
+      AssertTrue(DestValue.Typ = ltNil, 'Lua nil must survive assignment.');
+      SourceValue.SetClear;
+      DestValue.Assign(SourceValue);
+      AssertTrue(DestValue.Typ = ltNone, 'An unset value must survive assignment.');
+
+      AssertTrue(Source.ExecuteText('function fetch() return {answer=42}, function() return 7 end, coroutine.create(function() end) end'),
+        'The source values should initialize.');
+      AssertTrue(Source.IntroduceFunction('fetch'), 'The source function should be available.');
+      Fetch:=Source.Functions['fetch'];
+      AssertTrue(Fetch.Execute, 'The source function should return all three complex values.');
+      TableValue:=Source.NewValue(0);
+      FuncValue:=Source.NewValue(0);
+      ThreadValue:=Source.NewValue(0);
+      TableValue.Assign(Fetch.Results[0]);
+      FuncValue.Assign(Fetch.Results[1]);
+      ThreadValue.Assign(Fetch.Results[2]);
+      TableValue.Assign(TableValue);
+      AssertTrue(TableValue.AsTable <> Fetch.Results[0].AsTable, 'Assigned tables need independent Delphi wrappers.');
+      AssertTrue(FuncValue.AsFunc <> Fetch.Results[1].AsFunc, 'Assigned functions need independent Delphi wrappers.');
+      AssertTrue(ThreadValue.Compare(Fetch.Results[2], coEqual), 'Assignment should retain Lua coroutine identity.');
+      Fetch.Results[0].SetClear;
+      Fetch.Results[1].SetClear;
+      Fetch.Results[2].SetClear;
+      AssertEqual(42, TableValue.AsTable.AsInt['answer'], 'Clearing the source must leave the assigned table usable.');
+      AssertTrue(FuncValue.AsFunc.Execute, 'Clearing the source must leave the assigned function callable.');
+      AssertEqual(7, FuncValue.AsFunc.Results[0].AsInt, 'Assigned function returned an unexpected value.');
+      ThreadValue.SetGlobal('assigned_thread');
+      AssertTrue(Source.ExecuteText('assert(type(assigned_thread) == "thread")'), 'The assigned coroutine must remain live.');
+
+      DestValue.AsInt:=31;
+      try
+        DestValue.Assign(TableValue);
+        AssertTrue(False, 'An unrelated runtime must reject a table assignment.');
+      except
+        on ELuaException do ;
+      end;
+      AssertEqual(31, DestValue.AsInt, 'Rejecting a transfer must preserve the destination.');
+      AssertEqual(0, Source.Stack.Top, 'Assignment must balance the source stack.');
+      AssertEqual(0, Dest.Stack.Top, 'Assignment must balance the destination stack.');
+    finally
+      Dest.Free;
+    end;
+  finally
+    Source.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestConcurrentAssignment;
+var
+  States: Array[0..1] of TLua;
+  Values: Array[0..1] of TLuaValue;
+  Workers: Array[0..1] of TAssignmentWorker;
+  Ready: Array[0..1] of TEvent;
+  StartGate: TEvent;
+  I: Integer;
+begin
+  FillChar(States, SizeOf(States), 0);
+  FillChar(Workers, SizeOf(Workers), 0);
+  FillChar(Ready, SizeOf(Ready), 0);
+  StartGate:=TEvent.Create(nil, True, False, '');
+  try
+    for I:=0 to 1 do
+    begin
+      States[I]:=TLua.Create;
+      Values[I]:=States[I].NewValue(I);
+      Ready[I]:=TEvent.Create(nil, True, False, '');
+    end;
+    for I:=0 to 1 do
+    begin
+      Workers[I]:=TAssignmentWorker.Create(True);
+      Workers[I].Source:=Values[1-I];
+      Workers[I].Dest:=Values[I];
+      Workers[I].Ready:=Ready[I];
+      Workers[I].StartGate:=StartGate;
+      Workers[I].Start;
+    end;
+
+    for I:=0 to 1 do
+      AssertTrue(Ready[I].WaitFor(10000) = wrSignaled, 'Each worker must hold its destination lock before transferring.');
+    StartGate.SetEvent;
+    for I:=0 to 1 do
+    begin
+      Workers[I].WaitFor;
+      if Assigned(Workers[I].FatalException) then
+        raise ETestFailure.Create(Exception(Workers[I].FatalException).Message);
+      AssertTrue(Values[I].Lua = States[I], 'Concurrent assignment must preserve state ownership.');
+    end;
+    AssertTrue(Workers[0].Busy OR Workers[1].Busy, 'A transfer must break the wait cycle between nested scopes.');
+    for I:=0 to 1 do
+      AssertTrue((Values[I].AsInt = 0) OR (Values[I].AsInt = 1), 'Concurrent assignments must copy an intact source value.');
+  finally
+    StartGate.SetEvent;
+    for I:=0 to 1 do
+      Workers[I].Free;
+    for I:=0 to 1 do
+    begin
+      Ready[I].Free;
+      States[I].Free;
+    end;
+    StartGate.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestExternalViews;
+var
+  Raw, Co: TLuaState;
+  Root, AliasView, CoroutineView, Other: TLua;
+  Table: TLuaTable;
+  Value, Copied: TLuaValue;
+  Outer, Nested: IInterface;
+  RefId: Integer;
+begin
+  Raw:=luaL_newstate;
+  Root:=nil;
+  AliasView:=nil;
+  CoroutineView:=nil;
+  Other:=nil;
+  try
+    luaL_openlibs(Raw);
+    Co:=lua_newthread(Raw); // Keep the coroutine rooted on the external stack.
+    Root:=TLua.Volatile(Raw);
+    AliasView:=TLua.Acquire(Raw);
+    CoroutineView:=TLua.Volatile(Co);
+    Other:=TLua.Create;
+    Outer:=Root.AcquireLock;
+    try
+      Nested:=AliasView.AcquireLock;
+      AssertTrue(Outer = Nested, 'Views of an externally owned state must enter the same lock.');
+      Nested:=CoroutineView.AcquireLock;
+      AssertTrue(Outer = Nested, 'External coroutines must share the runtime lock.');
+    finally
+      Nested:=nil;
+      Outer:=nil;
+    end;
+
+    Table:=CoroutineView.NewTable;
+    Table.Add('answer', 42);
+    CoroutineView.Stack.PushInteger(17);
+    Root.Stack.PushInteger(19);
+    Root.Tables['alias_table']:=Table;
+    AssertEqual(19, Root.Stack.ToInteger(-1), 'SetTables must preserve the destination stack.');
+    AssertEqual(17, CoroutineView.Stack.ToInteger(-1), 'SetTables must preserve the source stack.');
+    AssertTrue(Root.ExecuteText('assert(alias_table.answer == 42)'), 'SetTables must transfer the actual table.');
+    Value:=CoroutineView.NewValue(0);
+    Value.AsTable:=Table;
+    Copied:=Root.NewValue(0);
+    Copied.Assign(Value);
+    AssertTrue(Copied.Compare(Value, coEqual), 'Coroutine assignments must preserve table identity.');
+    RefId:=Value.CopyToRef;
+    FreeAndNil(CoroutineView);
+    Root.PushAndUnref(RefId);
+    AssertTrue(Root.Stack.IsTable(-1), 'A reference must survive closing the external view that created it.');
+    Root.Stack.Pop;
+    try
+      Other.Tables['foreign']:=Copied.AsTable;
+      AssertTrue(False, 'SetTables must reject an unrelated table.');
+    except
+      on ELuaException do ;
+    end;
+    AssertEqual(0, Other.Stack.Top, 'Rejecting a foreign table must preserve the destination stack.');
+    AssertEqual(19, Root.Stack.ToInteger(-1), 'Rejecting a foreign table must preserve the source stack.');
+    AssertEqual(17, lua_tointeger(Co, -1), 'Closing a borrowed view must balance its coroutine stack.');
+  finally
+    Other.Free;
+    CoroutineView.Free;
+    AliasView.Free;
+    Root.Free;
+    lua_close(Raw);
+  end;
+end;
+
+procedure TLuaRegressionSuite.RejectNativeShutdown(Sender: TLua; Clazz: TLuaClass; Method: TLuaClassMethod; Args: TLuaArgs; Results: TLuaResults);
+begin
+  try
+    Sender.Free;
+  except
+    on ELuaThreadError do Results.PushBool(True);
   end;
 end;
 
@@ -1157,12 +1452,23 @@ begin
   try
     Blueprint:=LuaState.NewClass('LifetimeProxy');
     Blueprint.AddMethod('ping', ProxyLifetimePing);
+    Blueprint.AddMethod('check_shutdown', RejectNativeShutdown);
     Blueprint.OnRelease:=ProxyLifetimeRelease;
     Blueprint.Register;
 
     for I:=0 to High(Proxies) do
     begin
       Proxies[I]:=Blueprint.Construct(Pointer(I + 1));
+      if I = 0 then
+      begin
+        Invoker:=Proxies[I].Invoke('check_shutdown');
+        try
+          AssertTrue(Invoker.Execute, 'A direct native method must remain callable after rejecting shutdown.');
+          AssertTrue(Invoker.Results[0].AsBool, 'Direct native callbacks must reject reentrant shutdown.');
+        finally
+          Invoker.Free;
+        end;
+      end;
       AssertTrue(Assigned(Proxies[I]), 'Construct should create native lifetime proxies.');
       AssertTrue(Proxies[I].TryInvoke('ping', Invoker), 'Lifetime proxy method should resolve before destroy.');
       try
@@ -1233,7 +1539,10 @@ begin
   RunTest('Tables', TestTables);
   RunTest('Libraries', TestLibraries);
   RunTest('Threads', TestThreads);
-  RunTest('Thread ownership and coroutine shutdown', TestThreadOwnership);
+  RunTest('Shared state access and coroutine shutdown', TestSharedStateAccess);
+  RunTest('Value assignment', TestValueAssignment);
+  RunTest('Concurrent assignment', TestConcurrentAssignment);
+  RunTest('External runtime and coroutine views', TestExternalViews);
   RunTest('Independent reference tracking', TestIndependentReferences);
   RunTest('Multibyte script text', TestMultibyteScriptText);
   RunTest('Error handling', TestErrorHandling);

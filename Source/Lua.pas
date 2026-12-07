@@ -70,6 +70,13 @@ type
   TLuaResults = class;
   TLuaFunctionResults = class;
 
+  ILuaStateMutex = interface
+    procedure Enter;
+    function TryEnter: Boolean;
+    function Identity: Pointer;
+    procedure Leave;
+  end;
+
   // Lua exception
   ELuaException = class(Exception)
   private
@@ -125,6 +132,10 @@ type
     FLua: TLua;
     FRefId: Integer;
     FTyp: Integer;
+    function GetRefId: Integer;
+    function SharesRuntime(ALua: TLua): Boolean;
+    procedure RequireSameRuntime(ADest: TLua);
+    procedure PushOnto(ADest: TLua);
     function GetTypName: String;
     function GetTyp: TLuaType;
   strict protected
@@ -136,7 +147,6 @@ type
     procedure PopFromStack;
     procedure FromStack(AIndex: Integer);
   public
-    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure Assign(Source: TPersistent); override;
     procedure SetGlobal(AName: String);
@@ -147,7 +157,7 @@ type
     property Lua: TLua       read FLua;
     property Typ: TLuaType   read GetTyp;
     property TypName: String read GetTypName;
-    property RefId: Integer  read FRefId;
+    property RefId: Integer  read GetRefId;
   end;
 
   TLuaValue = class(TLuaObject)
@@ -302,6 +312,7 @@ type
     procedure SetAsPtr(Key: Variant; const Value: Pointer);
     procedure SetAsStr(Key: Variant; const Value: String);
     procedure SetAsTable(Key: Variant; const Value: TLuaTable);
+    function GetName: String;
     procedure SetName(const Value: String);
   protected
     class function New(ALua: TLua): TLuaTable; overload;
@@ -326,7 +337,7 @@ type
     function ToString(const AVarName: String = ''): String; reintroduce;
     property Count: Integer                                read GetCount;
     property Records[Index: Integer]: TLuaTableRecord      read GetRecords;                         default;
-    property Name: String                                  read FName          write SetName;
+    property Name: String                                  read GetName        write SetName;
     property AsStr[Key: Variant]: String                   read GetAsStr       write SetAsStr;
     property AsInt[Key: Variant]: Int64                    read GetAsInt       write SetAsInt;
     property AsBool[Key: Variant]: Boolean                 read GetAsBool      write SetAsBool;
@@ -612,7 +623,6 @@ type
     function Find(const AName: String; var AItem: LibConstant): Integer;
     function FindFunction(const AName: String): Integer;
   public
-    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure AddFunction(AName: String; ACallback: TLuaMethodEvent);
     procedure AddConstant(AName: String; AValue: Variant);
@@ -623,7 +633,7 @@ type
   private
     FStatus: TLuaStateStatus;
     FState: TLuaState;
-    FOwnerThread: TThreadID;
+    FStateMutex: ILuaStateMutex;
     FMemoryUsage: NativeInt;
     FLastErrorCode: Integer;
     FLastErrorName: String;
@@ -637,16 +647,24 @@ type
     FCallbacks: TObjectDictionary<Int64, TObject>;
     FLastCallbackId: Int64;
     FActiveCalls: Integer;
-    FTrackedRefs: TDictionary<Integer, Boolean>;
     FThreads: TList<TLuaThread>;
     FErrorHandlers: TInterfaceList;
     FClassBlueprints: TObjectList<TLuaClassBlueprint>;
     FClassBlueprintLookup: THashedStringList;
     FClassInheritor: TLuaClassInheritor;
     FFunctions: THashedStringList;
-    procedure CheckOwnerThread;
-    function GetState: TLuaState; inline;
-    function GetStack: TLuaStack; inline;
+    function EnterCall: TLua;
+    procedure LeaveCall(AOwner: TLua);
+    function PushTrackedRef(ARefId: Integer; ARelease: Boolean): Integer;
+    function GetState: TLuaState;
+    function GetStack: TLuaStack;
+    function GetLastErrorCode: Integer;
+    function GetLastErrorName: String;
+    function GetLastErrorMessage: String;
+    function GetLastErrorLuaMessage: String;
+    function GetMemoryUsage: NativeInt;
+    function GetScriptName: String;
+    procedure SetScriptName(const AName: String);
     function GetScriptText: String;
     procedure SetScriptSource(const Value: TStrings);
     procedure SetScriptText(const Value: String);
@@ -656,9 +674,8 @@ type
     procedure SetTables(Name: String; const Value: TLuaTable);
     function GetFunctions(Name: String): TLuaFunction;
     function GetClasses(AName: String): TLuaClassBlueprint;
-  strict protected
-    constructor Create(AState: TLuaState); overload;
   protected
+    constructor Create(AState: TLuaState; const AMutex: ILuaStateMutex = nil); overload;
     procedure ClearLastError;
     function GetRefOwner: TLua;
     procedure PreCleanup;
@@ -668,6 +685,8 @@ type
     class function Acquire(AState: TLuaState): TLua;
     class function Volatile(AState: TLuaState): TLua;
     constructor Create; overload;
+    // Keep this scope alive across a stack transaction and release it on the acquiring thread.
+    function AcquireLock: IInterface;
     procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure RegisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
@@ -695,14 +714,14 @@ type
     property Classes[Name: String]: TLuaClassBlueprint  read GetClasses;
     property Globals[Name: String]: Variant             read GetGlobals   write SetGlobals;
     property Tables[Name: String]: TLuaTable            read GetTables    write SetTables;
-    property LastErrorCode: Integer                     read FLastErrorCode;
-    property LastErrorName: String                      read FLastErrorName;
-    property LastErrorMessage: String                   read FLastErrorMessage;
-    property LastErrorLuaMessage: String                read FLastErrorLuaMessage;
+    property LastErrorCode: Integer                     read GetLastErrorCode;
+    property LastErrorName: String                      read GetLastErrorName;
+    property LastErrorMessage: String                   read GetLastErrorMessage;
+    property LastErrorLuaMessage: String                read GetLastErrorLuaMessage;
   published
-    property MemoryUsage: NativeInt read FMemoryUsage;
+    property MemoryUsage: NativeInt read GetMemoryUsage;
     property Stack: TLuaStack       read GetStack;
-    property ScriptName: String     read FScriptName   write FScriptName;
+    property ScriptName: String     read GetScriptName write SetScriptName;
     property ScriptSource: TStrings read FScriptSource write SetScriptSource;
     property ScriptText: String     read GetScriptText write SetScriptText;
   end;
@@ -711,26 +730,30 @@ type
   private
     FLua: TLua;
     FThread: TLuaState;
+    FStateMutex: ILuaStateMutex;
     FRefId: Integer;
     FLastErrorCode: Integer;
     FLastErrorName: String;
     FLastErrorCategory: String;
     FLastErrorLuaMessage: String;
     FStack: TLuaStack;
+    function GetLastErrorCode: Integer;
+    function GetLastErrorName: String;
+    function GetLastErrorCategory: String;
+    function GetLastErrorLuaMessage: String;
     procedure Detach(AUnref: Boolean);
   protected
     constructor Create(ALua: TLua); overload;
     constructor Create(ALua: TLua; AStackIdx: Integer); overload;
   public
-    procedure BeforeDestruction; override;
     destructor Destroy; override;
     function Execute(AString: String): Boolean;
     property Stack: TLuaStack read FStack;
-    property LastErrorCode: Integer read FLastErrorCode;
-    property LastErrorName: String read FLastErrorName;
-    property LastErrorCategory: String read FLastErrorCategory;
-    property LastErrorMessage: String read FLastErrorLuaMessage;
-    property LastErrorLuaMessage: String read FLastErrorLuaMessage;
+    property LastErrorCode: Integer read GetLastErrorCode;
+    property LastErrorName: String read GetLastErrorName;
+    property LastErrorCategory: String read GetLastErrorCategory;
+    property LastErrorMessage: String read GetLastErrorLuaMessage;
+    property LastErrorLuaMessage: String read GetLastErrorLuaMessage;
   end;
 
   TLuaStack = class(TPersistent)
@@ -739,7 +762,7 @@ type
       'LUA_TSTRING', 'LUA_TTABLE', 'LUA_TFUNCTION', 'LUA_TUSERDATA', 'LUA_TTHREAD');
   private
     FState: TLuaState;
-    FOwnerThread: TThreadID;
+    FStateMutex: ILuaStateMutex;
     FOwner: TLua;
     function CheckedState: TLuaState;
   protected
@@ -747,57 +770,57 @@ type
   public
     procedure DumpToStdOut;
     procedure DumpToDebugOut;
-    procedure Remove(AIndex: Integer); inline;
-    procedure Pop(ACount: Integer = 1); inline;
-    procedure RawSet(AIndex: Integer); inline;
-    procedure RawSetI(AIndex: Integer; AKey: NativeInt); inline;
-    procedure UnRef(ATable, ARefId: Integer); inline;
-    procedure SetGlobal(AName: String); inline;
-    procedure SetTable(AIndex: Integer); inline;
-    procedure SetMetaTable(AObjectIndex: Integer); inline;
-    procedure SetFuncs(AFuncs: TLuaReg; ANumUpvalues: Integer); inline;
-    procedure SetField(ATableIndex: Integer; AName: String); inline;
-    procedure CopyTable(ASource, ADest, AMeta: Integer); inline;
+    procedure Remove(AIndex: Integer);
+    procedure Pop(ACount: Integer = 1);
+    procedure RawSet(AIndex: Integer);
+    procedure RawSetI(AIndex: Integer; AKey: NativeInt);
+    procedure UnRef(ATable, ARefId: Integer);
+    procedure SetGlobal(AName: String);
+    procedure SetTable(AIndex: Integer);
+    procedure SetMetaTable(AObjectIndex: Integer);
+    procedure SetFuncs(AFuncs: TLuaReg; ANumUpvalues: Integer);
+    procedure SetField(ATableIndex: Integer; AName: String);
+    procedure CopyTable(ASource, ADest, AMeta: Integer);
     function PCall(AArgsCount, AResultCount, AErrorFuncIdx: Integer): Integer;
-    function GetMetaTable(AName: String): Integer; inline;
-    function GetGlobal(AName: String): Integer; inline;
-    function Ref(ATable: Integer): Integer; inline;
-    function RawGet(AIndex: Integer): Integer; inline;
-    function RawGetI(AIndex: Integer; AKey: NativeInt): Integer; inline;
-    function NewTable: Integer; inline;
-    function NewMetaTable(AName: String): Integer; inline;
-    function Typ(AIndex: Integer): Integer; inline;
-    function TypName(AIndex: Integer): String; inline;
-    function TypAsName(AIndex: Integer): String; inline;
-    function Top: Integer; inline;
-    function Next(AIndex: Integer): Boolean; inline;
-    function PushNil: Integer; inline;
-    function PushInteger(AValue: Int64): Integer; inline;
-    function PushNumber(AValue: Double): Integer; inline;
-    function PushBoolean(AValue: Boolean): Integer; inline;
-    function PushString(AValue: String): Integer; inline;
-    function PushPointer(AValue: Pointer): Integer; inline;
+    function GetMetaTable(AName: String): Integer;
+    function GetGlobal(AName: String): Integer;
+    function Ref(ATable: Integer): Integer;
+    function RawGet(AIndex: Integer): Integer;
+    function RawGetI(AIndex: Integer; AKey: NativeInt): Integer;
+    function NewTable: Integer;
+    function NewMetaTable(AName: String): Integer;
+    function Typ(AIndex: Integer): Integer;
+    function TypName(AIndex: Integer): String;
+    function TypAsName(AIndex: Integer): String;
+    function Top: Integer;
+    function Next(AIndex: Integer): Boolean;
+    function PushNil: Integer;
+    function PushInteger(AValue: Int64): Integer;
+    function PushNumber(AValue: Double): Integer;
+    function PushBoolean(AValue: Boolean): Integer;
+    function PushString(AValue: String): Integer;
+    function PushPointer(AValue: Pointer): Integer;
     function PushFunction(AValue: TLuaCallbackHandle): Integer;
-    function PushVariant(AValue: Variant): Integer; inline;
-    function PushValue(AIndex: Integer): Integer; inline;
-    function IsNil(AIndex: Integer): Boolean; inline;
-    function IsNone(AIndex: Integer): Boolean; inline;
-    function IsInteger(AIndex: Integer): Boolean; inline;
-    function IsNumber(AIndex: Integer): Boolean; inline;
-    function IsBoolean(AIndex: Integer): Boolean; inline;
-    function IsString(AIndex: Integer): Boolean; reintroduce; inline;
-    function IsPointer(AIndex: Integer): Boolean; inline;
-    function IsFunction(AIndex: Integer): Boolean; inline;
-    function IsTable(AIndex: Integer): Boolean; inline;
-    function IsThread(AIndex: Integer): Boolean; inline;
-    function ToInteger(AIndex: Integer): Int64; inline;
-    function ToNumber(AIndex: Integer): Double; inline;
-    function ToBoolean(AIndex: Integer): Boolean; inline;
-    function ToString(AIndex: Integer): String; reintroduce; inline;
-    function ToPointer(AIndex: Integer): Pointer; inline;
-    function ToFunction(AIndex: Integer): TLuaCFunctionEvent; inline;
-    function ToThread(AIndex: Integer): TLuaState; inline;
-    function ToVariant(AIndex: Integer): Variant; inline;
+    function PushVariant(AValue: Variant): Integer;
+    function PushValue(AIndex: Integer): Integer;
+    function IsNil(AIndex: Integer): Boolean;
+    function IsNone(AIndex: Integer): Boolean;
+    function IsInteger(AIndex: Integer): Boolean;
+    function IsNumber(AIndex: Integer): Boolean;
+    function IsBoolean(AIndex: Integer): Boolean;
+    function IsString(AIndex: Integer): Boolean; reintroduce;
+    function IsPointer(AIndex: Integer): Boolean;
+    function IsFunction(AIndex: Integer): Boolean;
+    function IsTable(AIndex: Integer): Boolean;
+    function IsThread(AIndex: Integer): Boolean;
+    function ToInteger(AIndex: Integer): Int64;
+    function ToNumber(AIndex: Integer): Double;
+    function ToBoolean(AIndex: Integer): Boolean;
+    function ToString(AIndex: Integer): String; reintroduce;
+    function ToPointer(AIndex: Integer): Pointer;
+    function ToFunction(AIndex: Integer): TLuaCFunctionEvent;
+    function ToThread(AIndex: Integer): TLuaState;
+    function ToVariant(AIndex: Integer): Variant;
   end;
 
   TLuaArgs = class(TPersistent)
@@ -805,6 +828,8 @@ type
     FLua: TLua;
     FCount: Integer;
     FValues: TObjectList<TLuaValue>;
+    function GetCount: Integer;
+    procedure SetCount(ACount: Integer);
     function GetValue(Index: Integer): TLuaValue;
   protected
     constructor Create(ALua: TLua; ACount: Integer = -1); // This class is not meant for public/user creation
@@ -814,7 +839,7 @@ type
     destructor Destroy; override;
     procedure Purge(AIndex: Integer);
     function Check(ATypes: Array of TLuaType; AExactLength: Boolean = True): Boolean;
-    property Count: Integer                   read FCount   write FCount;
+    property Count: Integer                   read GetCount write SetCount;
     property Value[Index: Integer]: TLuaValue read GetValue;             default;
   end;
 
@@ -850,10 +875,7 @@ type
 implementation
 
 uses
-  Math
-  {$IFNDEF FPC}
-    {$IFDEF MSWINDOWS}, Winapi.Windows{$ELSE}, Posix.Pthread{$ENDIF}
-  {$ENDIF};
+  Math, SyncObjs;
 
 { Helper }
 
@@ -934,81 +956,6 @@ begin
   end;
 end;
 
-function CloneLuaValueForLua(ALua: TLua; AValue: TLuaValue): TLuaValue;
-begin
-  if Assigned(AValue) then
-  begin
-    if (AValue.Lua.GetRefOwner = ALua.GetRefOwner) AND (AValue.RefId <> LUA_NOREF) AND (AValue.RefId <> LUA_REFNIL) then
-    begin
-      Result:=TLuaValue.FromRefId(ALua, AValue.RefId);
-    end else
-    begin
-      case AValue.Typ of
-        ltNone,
-        ltNil:
-        begin
-          Result:=TLuaValue.Clear(ALua);
-          Result.SetNil;
-        end;
-        ltBoolean:
-        begin
-          Result:=TLuaValue.FromValue(ALua, AValue.AsBool);
-        end;
-        ltNumber:
-        begin
-          if AValue.IsInt then
-            Result:=TLuaValue.FromValue(ALua, AValue.AsInt)
-          else
-            Result:=TLuaValue.FromValue(ALua, AValue.AsFloat);
-        end;
-        ltString:
-        begin
-          Result:=TLuaValue.FromValue(ALua, AValue.AsStr);
-        end;
-        ltLightUserdata,
-        ltUserdata:
-        begin
-          Result:=TLuaValue.FromValue(ALua, AValue.AsPtr);
-        end;
-        else
-        begin
-          raise ELuaException.Create('Cannot forward complex values across unrelated Lua states.');
-        end;
-      end;
-    end;
-  end else
-  begin
-    Result:=TLuaValue.Clear(ALua);
-    Result.SetNil;
-  end;
-end;
-
-procedure CopyLuaResultValues(ASource: TLuaResults; ADest: TLuaArgs); overload;
-var
-  I: Integer;
-begin
-  ADest.FValues.Clear;
-  ADest.FCount:=ASource.Count;
-
-  for I:=0 to ASource.Count - 1 do
-  begin
-    ADest.FValues.Add(CloneLuaValueForLua(ADest.FLua, ASource.FValues[I]));
-  end;
-end;
-
-procedure CopyLuaResultValues(ASource: TLuaResults; ADest: TLuaFunctionResults); overload;
-var
-  I: Integer;
-begin
-  ADest.FValues.Clear;
-  ADest.FCount:=ASource.Count;
-
-  for I:=0 to ASource.Count - 1 do
-  begin
-    ADest.FValues.Add(CloneLuaValueForLua(ADest.FLua, ASource.FValues[I]));
-  end;
-end;
-
 function EncodeLookupIndex(AIndex: Integer): TObject; inline;
 begin
   Result:=TObject(NativeInt(AIndex) + 1);
@@ -1022,19 +969,251 @@ begin
   Result:=DecodedIndex;
 end;
 
-function CurrentLuaThreadId: TThreadID; inline;
+type
+  TLuaSharedSection = class(TCriticalSection)
+    Users: Integer;
+  end;
+
+  TLuaStateMutex = class(TInterfacedObject, ILuaStateMutex)
+  private
+    FRegistry: Pointer;
+    FSection: TLuaSharedSection;
+  public
+    constructor Create(AState: TLuaState);
+    destructor Destroy; override;
+    procedure Enter;
+    function TryEnter: Boolean;
+    function Identity: Pointer;
+    procedure Leave;
+  end;
+
+  TLuaAccess = class(TInterfacedObject)
+  private
+    FMutex: ILuaStateMutex;
+    FNext: TLuaAccess;
+  public
+    constructor Create(const AMutex: ILuaStateMutex; ATryOnly: Boolean);
+    destructor Destroy; override;
+  end;
+
+threadvar
+  CurrentLuaAccess: TLuaAccess;
+
+var
+  RuntimeSections: TDictionary<Pointer, TLuaSharedSection>;
+  RuntimeSectionsLock: TCriticalSection;
+
+constructor TLuaStateMutex.Create(AState: TLuaState);
+var
+  Section: TLuaSharedSection;
 begin
-  {$IFDEF FPC}
-  Result:=System.GetCurrentThreadID;
-  {$ELSE}
-  Result:=GetCurrentThreadID;
-  {$ENDIF}
+  inherited Create;
+  if NOT Assigned(AState) then
+    raise ELuaThreadError.Create('Cannot attach to a closed Lua state.');
+
+  // The registry pseudo-index identifies the shared table without pushing onto
+  // a coroutine stack. Its identity is stable for the lifetime of the runtime.
+  FRegistry:=lua_topointer(AState, LUA_REGISTRYINDEX);
+  RuntimeSectionsLock.Acquire;
+  try
+    if NOT RuntimeSections.TryGetValue(FRegistry, Section) then
+    begin
+      Section:=TLuaSharedSection.Create;
+      try
+        RuntimeSections.Add(FRegistry, Section);
+      except
+        Section.Free;
+        raise;
+      end;
+    end;
+    Inc(Section.Users);
+    FSection:=Section;
+  finally
+    RuntimeSectionsLock.Release;
+  end;
 end;
 
-procedure CheckLuaThread(AOwner: TThreadID); inline;
+destructor TLuaStateMutex.Destroy;
 begin
-  if (AOwner <> 0) AND (AOwner <> CurrentLuaThreadId) then
-    raise ELuaThreadError.Create('Access the Lua state on its owning OS thread.');
+  if Assigned(FSection) then
+  begin
+    RuntimeSectionsLock.Acquire;
+    try
+      Dec(FSection.Users);
+      if FSection.Users = 0 then
+      begin
+        RuntimeSections.Remove(FRegistry);
+        FSection.Free;
+      end;
+    finally
+      RuntimeSectionsLock.Release;
+    end;
+  end;
+  inherited;
+end;
+
+function TLuaStateMutex.TryEnter: Boolean;
+begin
+  Result:=FSection.TryEnter;
+end;
+
+function TLuaStateMutex.Identity: Pointer;
+begin
+  Result:=FSection;
+end;
+
+procedure TLuaStateMutex.Enter;
+begin
+  FSection.Acquire;
+end;
+
+procedure TLuaStateMutex.Leave;
+begin
+  FSection.Release;
+end;
+
+constructor TLuaAccess.Create(const AMutex: ILuaStateMutex; ATryOnly: Boolean);
+begin
+  inherited Create;
+  if ATryOnly then
+  begin
+    if NOT AMutex.TryEnter then
+      raise ELuaThreadError.Create('A value transfer would block while another Lua runtime is locked.');
+  end else
+    AMutex.Enter;
+  FMutex:=AMutex;
+  FNext:=CurrentLuaAccess;
+  CurrentLuaAccess:=Self;
+end;
+
+destructor TLuaAccess.Destroy;
+var
+  Access: TLuaAccess;
+begin
+  if Assigned(FMutex) then
+  begin
+    if CurrentLuaAccess = Self then
+      CurrentLuaAccess:=FNext
+    else
+    begin
+      Access:=CurrentLuaAccess;
+      while Assigned(Access) AND (Access.FNext <> Self) do
+        Access:=Access.FNext;
+      if Assigned(Access) then
+        Access.FNext:=FNext;
+    end;
+    FMutex.Leave;
+  end;
+
+  inherited;
+end;
+
+function AcquireStateAccess(const AMutex: ILuaStateMutex; AKeepScope: Boolean = False; ATryOnly: Boolean = False): IInterface;
+var
+  Access: TLuaAccess;
+begin
+  Result:=nil;
+  if NOT Assigned(AMutex) then
+    Exit;
+
+  Access:=CurrentLuaAccess;
+  while Assigned(Access) do
+  begin
+    if Access.FMutex.Identity = AMutex.Identity then
+    begin
+      // An outer scope already holds the state, including during Lua callbacks.
+      if AKeepScope then
+        Result:=Access;
+      Exit;
+    end;
+    Access:=Access.FNext;
+  end;
+
+  Result:=TLuaAccess.Create(AMutex, ATryOnly);
+end;
+
+function AcquireLuaAccess(ALua: TLua): IInterface;
+begin
+  Result:=nil;
+  if Assigned(ALua) then
+    Result:=AcquireStateAccess(ALua.FStateMutex);
+end;
+
+function CloneLuaValueForLua(ADest: TLua; AValue: TLuaValue; out DestAccess: IInterface): TLuaValue;
+var
+  Kind: TLuaType;
+  Scalar: Variant;
+  Address: Pointer;
+
+  procedure ReadScalar;
+  var
+    SourceAccess: IInterface;
+  begin
+    SourceAccess:=AcquireStateAccess(AValue.FLua.FStateMutex, False, Assigned(CurrentLuaAccess));
+    Kind:=AValue.Typ;
+    case Kind of
+      ltBoolean, ltNumber, ltString: Scalar:=AValue.AsVariant;
+      ltLightUserdata: Address:=AValue.AsPtr;
+      ltNone, ltNil: ;
+      else raise ELuaException.Create('Cannot forward complex values across unrelated Lua states.');
+    end;
+  end;
+
+begin
+  if AValue.SharesRuntime(ADest) then
+  begin
+    DestAccess:=AcquireLuaAccess(ADest);
+    // Duplicate the registry reference and construct independent Delphi wrappers.
+    if AValue.FRefId >= 0 then
+      Exit(TLuaValue.FromRefId(ADest, AValue.FRefId));
+    ReadScalar;
+  end else
+  begin
+    // Release the source before entering the destination. An enclosing callback
+    // or caller-held scope can still own a lock, so never block on a second one.
+    ReadScalar;
+    DestAccess:=AcquireStateAccess(ADest.FStateMutex, False, Assigned(CurrentLuaAccess));
+  end;
+
+  Result:=TLuaValue.Clear(ADest);
+  try
+    case Kind of
+      ltBoolean, ltNumber, ltString: Result.AsVariant:=Scalar;
+      ltLightUserdata: Result.AsPtr:=Address;
+      ltNil: Result.SetNil;
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+procedure CopyLuaResultValues(ASource: TLuaResults; ADest: TLuaArgs); overload;
+var
+  Access: IInterface;
+  I: Integer;
+begin
+  ADest.FValues.Clear;
+  ADest.FCount:=ASource.Count;
+
+  for I:=0 to ASource.Count - 1 do
+  begin
+    ADest.FValues.Add(CloneLuaValueForLua(ADest.FLua, ASource.FValues[I], Access));
+  end;
+end;
+
+procedure CopyLuaResultValues(ASource: TLuaResults; ADest: TLuaFunctionResults); overload;
+var
+  Access: IInterface;
+  I: Integer;
+begin
+  ADest.FValues.Clear;
+  ADest.FCount:=ASource.Count;
+
+  for I:=0 to ASource.Count - 1 do
+  begin
+    ADest.FValues.Add(CloneLuaValueForLua(ADest.FLua, ASource.FValues[I], Access));
+  end;
 end;
 
 function FindOwnedLua(AState: TLuaState): TLua;
@@ -1047,16 +1226,33 @@ begin
   lua_pop(AState, 1);
 end;
 
-function ProtectedLuaCall(AOwner: TLua; AState: TLuaState; AArgs, AResults, AErrorFunc: Integer): Integer;
+function TLua.EnterCall: TLua;
 begin
-  if NOT Assigned(AOwner) then
+  Result:=GetRefOwner;
+  Inc(FActiveCalls);
+  if Result <> Self then
+    Inc(Result.FActiveCalls);
+end;
+
+procedure TLua.LeaveCall(AOwner: TLua);
+begin
+  if AOwner <> Self then
+    Dec(AOwner.FActiveCalls);
+  Dec(FActiveCalls);
+end;
+
+function ProtectedLuaCall(AView: TLua; AState: TLuaState; AArgs, AResults, AErrorFunc: Integer): Integer;
+var
+  Owner: TLua;
+begin
+  if NOT Assigned(AView) then
     Exit(lua_pcall(AState, AArgs, AResults, AErrorFunc));
 
-  Inc(AOwner.FActiveCalls);
+  Owner:=AView.EnterCall;
   try
     Result:=lua_pcall(AState, AArgs, AResults, AErrorFunc);
   finally
-    Dec(AOwner.FActiveCalls);
+    AView.LeaveCall(Owner);
   end;
 end;
 
@@ -1165,7 +1361,6 @@ begin
   if NOT Assigned(Owner) then
     Exit;
 
-  Owner.CheckOwnerThread;
   Id:=lua_tointeger(L, lua_upvalueindex(1));
   if NOT Owner.FCallbacks.TryGetValue(Id, Entry) then
     Exit;
@@ -1331,7 +1526,10 @@ begin
 
   Lua:=AOwner;
   if AOwner.FState <> L then
-    Lua:=TLua.Volatile(L);
+  begin
+    Lua:=TLua.Create(L, AOwner.FStateMutex);
+    Inc(Lua.FActiveCalls);
+  end;
   try
     // Always create the results object, we need it anyways
     Results:=TLuaResults.Create(Lua);
@@ -1576,7 +1774,10 @@ begin
         Results.Free;
       finally
         if Lua <> AOwner then
+        begin
+          Dec(Lua.FActiveCalls);
           Lua.Free;
+        end;
       end;
     end;
   end;
@@ -1585,11 +1786,13 @@ end;
 { TLuaObject }
 
 constructor TLuaObject.Create(ALua: TLua; AType: TLuaObjectAcquisition = oaDefault; AValue: Integer = 0);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(ALua);
   inherited Create;
 
   FRefId:=LUA_NOREF;
-  ALua.CheckOwnerThread;
   FLua:=ALua;
   FTyp:=LUA_TNONE;
 
@@ -1621,15 +1824,11 @@ begin
   Initialize;
 end;
 
-procedure TLuaObject.BeforeDestruction;
-begin
-  if Assigned(FLua) then
-    FLua.CheckOwnerThread;
-  inherited;
-end;
-
 destructor TLuaObject.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
 
   inherited;
@@ -1643,43 +1842,93 @@ end;
 
 function TLuaObject.CheckState(ALua: TLua): Boolean;
 begin
-  Result:=FLua.State = ALua.State;
+  Result:=Assigned(FLua) AND Assigned(ALua) AND (FLua.FState = ALua.FState);
+end;
+
+function TLuaObject.SharesRuntime(ALua: TLua): Boolean;
+begin
+  Result:=Assigned(FLua) AND Assigned(ALua) AND (FLua.FStateMutex.Identity = ALua.FStateMutex.Identity);
+end;
+
+procedure TLuaObject.RequireSameRuntime(ADest: TLua);
+begin
+  if NOT SharesRuntime(ADest) then
+    raise ELuaException.Create('The Lua object belongs to a different runtime.');
+end;
+
+procedure TLuaObject.PushOnto(ADest: TLua);
+begin
+  RequireSameRuntime(ADest);
+  if FLua.FState = ADest.FState then
+    PushToStack
+  else if FRefId >= 0 then
+    ADest.Stack.RawGetI(LUA_REGISTRYINDEX, FRefId)
+  else
+  begin
+    if NOT lua_checkstack(ADest.FState, 1) then
+      raise ELuaException.Create('Cannot grow the destination Lua stack.');
+    PushToStack;
+    lua_xmove(FLua.FState, ADest.FState, 1);
+  end;
+end;
+
+function TLuaObject.GetRefId: Integer;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireLuaAccess(FLua);
+  Result:=FRefId;
 end;
 
 function TLuaObject.Compare(AValue: TLuaObject; AOperation: TLuaCompareOperation): Boolean;
+var
+  Access: IInterface;
 begin
-  AValue.PushToStack;
+  Access:=AcquireLuaAccess(FLua);
+  AValue.PushOnto(FLua);
   PushToStack;
   try
     Result:=lua_compare(FLua.State, -1, -2, Ord(AOperation));
   finally
-    PopFromStack;
-    AValue.PopFromStack;
+    FLua.Stack.Pop(2);
+  end;
+end;
+
+var
+  TrackedRefsKey: Byte;
+
+procedure PushTrackedRefs(L: TLuaState);
+begin
+  if lua_rawgetp(L, LUA_REGISTRYINDEX, @TrackedRefsKey) = LUA_TNIL then
+  begin
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_pushvalue(L, -1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, @TrackedRefsKey);
   end;
 end;
 
 function TLuaObject.CopyToRef: Integer;
 var
-  Owner: TLua;
+  Access: IInterface;
 begin
-  Owner:=FLua.GetRefOwner;
+  Access:=AcquireLuaAccess(FLua);
   PushToStack;
-  Result:=FLua.Stack.Ref(LUA_REGISTRYINDEX);
-  if Result = LUA_REFNIL then
-    Exit;
-
-  try
-    if NOT Assigned(Owner.FTrackedRefs) then
-      Owner.FTrackedRefs:=TDictionary<Integer, Boolean>.Create;
-    Owner.FTrackedRefs.Add(Result, True);
-  except
-    FLua.Stack.UnRef(LUA_REGISTRYINDEX, Result);
-    raise;
+  Result:=luaL_ref(FLua.FState, LUA_REGISTRYINDEX);
+  if Result >= 0 then
+  begin
+    PushTrackedRefs(FLua.FState);
+    lua_pushboolean(FLua.FState, True);
+    lua_rawseti(FLua.FState, -2, Result);
+    lua_pop(FLua.FState, 1);
   end;
 end;
 
 procedure TLuaObject.UnRef;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if (FRefId <> LUA_NOREF) AND ((FRefId <> LUA_REFNIL)) then
   begin
     FLua.Stack.UnRef(LUA_REGISTRYINDEX, FRefId);
@@ -1690,18 +1939,20 @@ begin
 end;
 
 procedure TLuaObject.Assign(Source: TPersistent);
+var
+  Access: IInterface;
 begin
-  if Source IS TLuaObject then
-  begin
-    // Remove existing reference
-    UnRef;
-
-    FLua:=TLuaObject(Source).FLua;
-
-    TLuaObject(Source).PushToStack;
+  if (Source = Self) OR NOT (Source IS TLuaObject) then
+    Exit;
+  Access:=AcquireLuaAccess(FLua);
+  TLuaObject(Source).PushOnto(FLua);
+  try
     FromStack(-1);
-    TLuaObject(Source).PopFromStack;
+  finally
+    PopFromStack;
   end;
+  if Self IS TLuaTable then
+    TLuaTable(Self).Update;
 end;
 
 procedure TLuaObject.FromStack(AIndex: Integer);
@@ -1718,12 +1969,18 @@ begin
 end;
 
 function TLuaObject.GetTyp: TLuaType;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=TLuaType(FTyp);
 end;
 
 function TLuaObject.GetTypName: String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=String(StrPas(lua_typename(FLua.State, FTyp)));
 end;
 
@@ -1737,7 +1994,10 @@ begin
 end;
 
 function TLuaObject.PushToStack: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push RefId value to the stack
   FLua.Stack.RawGetI(LUA_REGISTRYINDEX, FRefId);
 
@@ -1746,7 +2006,10 @@ begin
 end;
 
 procedure TLuaObject.SetGlobal(AName: String);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   PushToStack;
   FLua.Stack.SetGlobal(AName);
 end;
@@ -1754,7 +2017,10 @@ end;
 { TLuaValue }
 
 destructor TLuaValue.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Remove the valie from the TLua cleanup list, if it is in there...
   FLua.NotifyCleanup(Self, opRemove);
 
@@ -1812,7 +2078,12 @@ end;
 class function TLuaValue.Copy(AValue: TLuaValue): TLuaValue;
 begin
   Result:=TLuaValue.Create(AValue.Lua, oaNone);
-  Result.Assign(AValue);
+  try
+    Result.Assign(AValue);
+  except
+    Result.Free;
+    raise;
+  end;
 end;
 
 class function TLuaValue.FromRefId(ALua: TLua; ARefId: Integer): TLuaValue;
@@ -1851,17 +2122,36 @@ begin
 end;
 
 procedure TLuaValue.Assign(Source: TPersistent);
+var
+  Access: IInterface;
+  Cloned: TLuaValue;
 begin
-  inherited Assign(Source);
-
-  if Source IS TLuaValue then
+  if (Source = Self) OR NOT (Source IS TLuaObject) then
+    Exit;
+  if NOT (Source IS TLuaValue) then
   begin
-    FValue:=TLuaValue(Source).FValue;
-    FSimpleBool:=TLuaValue(Source).FSimpleBool;
-    FSimpleFloat:=TLuaValue(Source).FSimpleFloat;
-    FSimpleInt:=TLuaValue(Source).FSimpleInt;
-    FSimpleStr:=TLuaValue(Source).FSimpleStr;
-    FSimpleTyp:=TLuaValue(Source).FSimpleTyp;
+    Access:=AcquireLuaAccess(FLua);
+    inherited Assign(Source);
+    Initialize;
+    Exit;
+  end;
+
+  Cloned:=CloneLuaValueForLua(FLua, TLuaValue(Source), Access);
+  try
+    // Move the independent reference and its owned wrappers into the destination.
+    UnRef;
+    FRefId:=Cloned.FRefId;
+    FTyp:=Cloned.FTyp;
+    FValue:=Cloned.FValue;
+    FSimpleTyp:=Cloned.FSimpleTyp;
+    FSimpleBool:=Cloned.FSimpleBool;
+    FSimpleInt:=Cloned.FSimpleInt;
+    FSimpleFloat:=Cloned.FSimpleFloat;
+    FSimpleStr:=Cloned.FSimpleStr;
+    Cloned.FRefId:=LUA_NOREF;
+    Cloned.FValue.K:=lvtEmpty;
+  finally
+    Cloned.Free;
   end;
 end;
 
@@ -1875,12 +2165,18 @@ begin
 end;
 
 procedure TLuaValue.SetClear;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
 end;
 
 procedure TLuaValue.SetNil;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
 
   FValue.V:=Null;
@@ -1907,8 +2203,11 @@ begin
 end;
 
 procedure TLuaValue.SetAsBlueprint(const Value: TLuaClassBlueprint);
+var
+  Access: IInterface;
 begin
-  Value.PushToStack;
+  Access:=AcquireLuaAccess(FLua);
+  Value.PushOnto(FLua);
   FromStack(-1);
   PopFromStack;
 
@@ -1916,7 +2215,10 @@ begin
 end;
 
 procedure TLuaValue.SetAsBool(const Value: Boolean);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
   FTyp:=LUA_TBOOLEAN;
   FValue.K:=lvtSimple;
@@ -1927,8 +2229,11 @@ begin
 end;
 
 procedure TLuaValue.SetAsClass(const Value: TLuaClass);
+var
+  Access: IInterface;
 begin
-  Value.PushToStack;
+  Access:=AcquireLuaAccess(FLua);
+  Value.PushOnto(FLua);
   FromStack(-1);
   PopFromStack;
 
@@ -1936,7 +2241,10 @@ begin
 end;
 
 procedure TLuaValue.SetAsFloat(const Value: Double);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
   FTyp:=LUA_TNUMBER;
   FValue.K:=lvtSimple;
@@ -1947,8 +2255,11 @@ begin
 end;
 
 procedure TLuaValue.SetAsFunc(const Value: TLuaFunction);
+var
+  Access: IInterface;
 begin
-  Value.PushToStack;
+  Access:=AcquireLuaAccess(FLua);
+  Value.PushOnto(FLua);
   FromStack(-1);
   PopFromStack;
 
@@ -1956,7 +2267,10 @@ begin
 end;
 
 procedure TLuaValue.SetAsInt(const Value: Int64);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
   FTyp:=LUA_TNUMBER;
   FValue.K:=lvtSimple;
@@ -1967,7 +2281,10 @@ begin
 end;
 
 procedure TLuaValue.SetAsPtr(const Value: Pointer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
   FTyp:=LUA_TLIGHTUSERDATA;
   FValue.K:=lvtPointer;
@@ -1976,7 +2293,10 @@ begin
 end;
 
 procedure TLuaValue.SetAsStr(const Value: String);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   UnRef;
   FTyp:=LUA_TSTRING;
   FValue.K:=lvtSimple;
@@ -1987,8 +2307,11 @@ begin
 end;
 
 procedure TLuaValue.SetAsTable(const Value: TLuaTable);
+var
+  Access: IInterface;
 begin
-  Value.PushToStack;
+  Access:=AcquireLuaAccess(FLua);
+  Value.PushOnto(FLua);
   FromStack(-1);
   PopFromStack;
 
@@ -1997,8 +2320,10 @@ end;
 
 procedure TLuaValue.SetAsVariant(const Value: Variant);
 var
+  Access: IInterface;
   ValueType: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   ValueType:=VarType(Value) AND varTypeMask;
 
   if VarIsNull(Value) then
@@ -2136,7 +2461,10 @@ begin
 end;
 
 function TLuaValue.PushToStack: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if (RefId <> LUA_NOREF) AND (RefId <> LUA_REFNIL) then
   begin
     Result:=inherited PushToStack;
@@ -2173,7 +2501,10 @@ begin
 end;
 
 function TLuaValue.GetAsBlueprint: TLuaClassBlueprint;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FValue.K = lvtBlueprint then
     Result:=FValue.B
   else
@@ -2181,7 +2512,10 @@ begin
 end;
 
 function TLuaValue.GetAsBool: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FSimpleTyp = lstBoolean then
     Result:=FSimpleBool
   else
@@ -2189,7 +2523,10 @@ begin
 end;
 
 function TLuaValue.GetAsClass: TLuaClass;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FValue.K = lvtClass then
     Result:=FValue.C
   else
@@ -2197,7 +2534,10 @@ begin
 end;
 
 function TLuaValue.GetAsFloat: Double;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FSimpleTyp = lstFloat then
     Result:=FSimpleFloat
   else if FSimpleTyp = lstInteger then
@@ -2207,7 +2547,10 @@ begin
 end;
 
 function TLuaValue.GetAsFunc: TLuaFunction;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FValue.K = lvtFunction then
     Result:=FValue.F
   else
@@ -2215,7 +2558,10 @@ begin
 end;
 
 function TLuaValue.GetAsInt: Int64;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FSimpleTyp = lstInteger then
     Result:=FSimpleInt
   else if FSimpleTyp = lstFloat then
@@ -2225,7 +2571,10 @@ begin
 end;
 
 function TLuaValue.GetAsPtr: Pointer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FValue.K = lvtPointer then
     Result:=FValue.P
   else
@@ -2233,7 +2582,10 @@ begin
 end;
 
 function TLuaValue.GetAsStr: String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:='';
 
   if FSimpleTyp = lstString then
@@ -2256,7 +2608,10 @@ begin
 end;
 
 function TLuaValue.GetAsTable: TLuaTable;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if FValue.K = lvtTable then
     Result:=FValue.T
   else
@@ -2264,7 +2619,10 @@ begin
 end;
 
 function TLuaValue.GetAsVariant: Variant;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=Unassigned;
 
   if FSimpleTyp = lstBoolean then
@@ -2286,57 +2644,90 @@ begin
 end;
 
 function TLuaValue.GetIsBlueprint: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K = lvtBlueprint;
 end;
 
 function TLuaValue.GetIsBool: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FTyp = LUA_TBOOLEAN;
 end;
 
 function TLuaValue.GetIsClass: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K = lvtClass;
 end;
 
 function TLuaValue.GetIsFloat: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FSimpleTyp = lstFloat;
 end;
 
 function TLuaValue.GetIsFunc: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FTyp = LUA_TFUNCTION;
 end;
 
 function TLuaValue.GetIsInt: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FSimpleTyp = lstInteger;
 end;
 
 function TLuaValue.GetIsNil: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K = lvtEmpty;
 end;
 
 function TLuaValue.GetIsPtr: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K = lvtPointer;
 end;
 
 function TLuaValue.GetIsSet: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K <> lvtEmpty;
 end;
 
 function TLuaValue.GetIsStr: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FSimpleTyp = lstString;
 end;
 
 function TLuaValue.GetIsTable: Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValue.K = lvtTable;
 end;
 
@@ -2357,7 +2748,10 @@ begin
 end;
 
 destructor TLuaTableRecord.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FreeAndNil(FKey);
 
   inherited;
@@ -2368,7 +2762,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsBool(const Value: Boolean);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2382,13 +2779,17 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsClass(const Value: TLuaClass);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
+  Value.RequireSameRuntime(FLua);
   // Push table to stack
   FTable.PushToStack;
 
   // Set new values
   FKey.PushToStack;
-  Value.PushToStack;
+  Value.PushOnto(FLua);
   FLua.Stack.SetTable(-3);
 
   // Remove the table from stack
@@ -2396,7 +2797,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsFloat(const Value: Double);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2410,13 +2814,17 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsFunc(const Value: TLuaFunction);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
+  Value.RequireSameRuntime(FLua);
   // Push table to stack
   FTable.PushToStack;
 
   // Set new values
   FKey.PushToStack;
-  Value.PushToStack;
+  Value.PushOnto(FLua);
   FLua.Stack.SetTable(-3);
 
   // Remove the table from stack
@@ -2424,7 +2832,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsInt(const Value: Int64);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2438,7 +2849,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsPtr(const Value: Pointer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2452,7 +2866,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsStr(const Value: string);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2466,7 +2883,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsTable(const Value: TLuaTable);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Do not allow to set the table to itself, this will fuck up things...
   if FTable.Compare(Value, coEqual) then
   begin
@@ -2478,7 +2898,7 @@ begin
 
   // Set new values
   FKey.PushToStack;
-  Value.PushToStack;
+  Value.PushOnto(FLua);
   FLua.Stack.SetTable(-3);
 
   // Remove the table from stack
@@ -2486,7 +2906,10 @@ begin
 end;
 
 procedure TLuaTableRecord.SetAsVariant(const Value: Variant);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push table to stack
   FTable.PushToStack;
 
@@ -2538,8 +2961,10 @@ end;
 
 procedure TLuaTable.SetAsBool(Key: Variant; const Value: Boolean);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsBool:=Value;
@@ -2549,8 +2974,10 @@ end;
 
 procedure TLuaTable.SetAsClass(Key: Variant; const Value: TLuaClass);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsClass:=Value;
@@ -2560,8 +2987,10 @@ end;
 
 procedure TLuaTable.SetAsFloat(Key: Variant; const Value: Double);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsFloat:=Value;
@@ -2571,8 +3000,10 @@ end;
 
 procedure TLuaTable.SetAsFunc(Key: Variant; const Value: TLuaFunction);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsFunc:=Value;
@@ -2582,8 +3013,10 @@ end;
 
 procedure TLuaTable.SetAsInt(Key: Variant; const Value: Int64);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsInt:=Value;
@@ -2593,8 +3026,10 @@ end;
 
 procedure TLuaTable.SetAsPtr(Key: Variant; const Value: Pointer);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsPtr:=Value;
@@ -2604,8 +3039,10 @@ end;
 
 procedure TLuaTable.SetAsStr(Key: Variant; const Value: String);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsStr:=Value;
@@ -2615,8 +3052,10 @@ end;
 
 procedure TLuaTable.SetAsTable(Key: Variant; const Value: TLuaTable);
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if GetRecordByKey(Key, Entry) then
   begin
     Entry.AsTable:=Value;
@@ -2624,8 +3063,19 @@ begin
   end;
 end;
 
-procedure TLuaTable.SetName(const Value: String);
+function TLuaTable.GetName: String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
+  Result:=FName;
+end;
+
+procedure TLuaTable.SetName(const Value: String);
+var
+  Access: IInterface;
+begin
+  Access:=AcquireLuaAccess(FLua);
   FName:=Value;
 
   // If we have a name, register the table in globals
@@ -2636,7 +3086,10 @@ begin
 end;
 
 procedure TLuaTable.Add(AValue: Variant);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Increment the numeric index
   Inc(FLastNumIndex);
 
@@ -2656,8 +3109,11 @@ begin
 end;
 
 procedure TLuaTable.Add(AValue: TLuaValue);
+var
+  Access: IInterface;
 begin
-  if AValue.CheckState(FLua) then
+  Access:=AcquireLuaAccess(FLua);
+  if AValue.SharesRuntime(FLua) then
   begin
     // Increment the numeric index
     Inc(FLastNumIndex);
@@ -2667,7 +3123,7 @@ begin
 
     // Push the new key and value to the stack
     FLua.Stack.PushInteger(FLastNumIndex);
-    AValue.PushToStack;
+    AValue.PushOnto(FLua);
     FLua.Stack.SetTable(-3);
 
     // Remove the table from stack
@@ -2679,7 +3135,10 @@ begin
 end;
 
 procedure TLuaTable.Add(AKey, AValue: Variant);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Push the table to the stack
   PushToStack;
 
@@ -2697,15 +3156,18 @@ end;
 
 
 procedure TLuaTable.Add(AKey: Variant; AValue: TLuaValue);
+var
+  Access: IInterface;
 begin
-  if AValue.CheckState(FLua) then
+  Access:=AcquireLuaAccess(FLua);
+  if AValue.SharesRuntime(FLua) then
   begin
     // Push the table to the stack
     PushToStack;
 
     // Push the new key and value to the stack
     FLua.Stack.PushVariant(AKey);
-    AValue.PushToStack;
+    AValue.PushOnto(FLua);
     FLua.Stack.SetTable(-3);
 
     // Remove the table from stack
@@ -2717,14 +3179,18 @@ begin
 end;
 
 procedure TLuaTable.BeginUpdate;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   Inc(FUpdating);
 end;
 
 procedure TLuaTable.EndUpdate;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   if FUpdating > 0 then
   begin
     Dec(FUpdating);
@@ -2737,8 +3203,10 @@ end;
 
 procedure TLuaTable.Clear;
 var
+  Access: IInterface;
   I: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   try
     for I:=0 to FRecords.Count - 1 do
     begin
@@ -2750,7 +3218,10 @@ begin
 end;
 
 destructor TLuaTable.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   // Remove this table from the TLua cleanup list
   FLua.NotifyCleanup(Self, opRemove);
 
@@ -2862,8 +3333,10 @@ function TLuaTable.ToString(const AVarName: String = ''): String;
   end;
 
 var
+  Access: IInterface;
   Ident: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Ident:=0;
 
   if Trim(AVarName) <> '' then
@@ -2880,8 +3353,10 @@ begin
 end;
 
 procedure TLuaTable.Update;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   // Reiterate the table
   if FUpdating = 0 then
   begin
@@ -2891,8 +3366,10 @@ end;
 
 function TLuaTable.GetAsBlueprint(Key: Variant): TLuaClassBlueprint;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if GetRecordByKey(Key, Entry) then
@@ -2903,8 +3380,10 @@ end;
 
 function TLuaTable.GetAsBool(Key: Variant): Boolean;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=False;
 
   if GetRecordByKey(Key, Entry) then
@@ -2915,8 +3394,10 @@ end;
 
 function TLuaTable.GetAsClass(Key: Variant): TLuaClass;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if GetRecordByKey(Key, Entry) then
@@ -2927,8 +3408,10 @@ end;
 
 function TLuaTable.GetAsFloat(Key: Variant): Double;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=0.0;
 
   if GetRecordByKey(Key, Entry) then
@@ -2939,8 +3422,10 @@ end;
 
 function TLuaTable.GetAsFunc(Key: Variant): TLuaFunction;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if GetRecordByKey(Key, Entry) then
@@ -2951,8 +3436,10 @@ end;
 
 function TLuaTable.GetAsInt(Key: Variant): Int64;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=0;
 
   if GetRecordByKey(Key, Entry) then
@@ -2963,8 +3450,10 @@ end;
 
 function TLuaTable.GetAsPtr(Key: Variant): Pointer;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if GetRecordByKey(Key, Entry) then
@@ -2975,8 +3464,10 @@ end;
 
 function TLuaTable.GetAsStr(Key: Variant): String;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:='';
 
   if GetRecordByKey(Key, Entry) then
@@ -2987,8 +3478,10 @@ end;
 
 function TLuaTable.GetAsTable(Key: Variant): TLuaTable;
 var
+  Access: IInterface;
   Entry: TLuaTableRecord;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if GetRecordByKey(Key, Entry) then
@@ -2998,7 +3491,10 @@ begin
 end;
 
 function TLuaTable.GetCount: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FRecords.Count;
 end;
 
@@ -3041,7 +3537,10 @@ begin
 end;
 
 function TLuaTable.GetRecords(Index: Integer): TLuaTableRecord;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if (Index >= 0) AND (Index < FRecords.Count) then
@@ -3104,7 +3603,10 @@ begin
 end;
 
 destructor TLuaFunction.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FreeAndNil(FArgs);
   FreeAndNil(FResults);
 
@@ -3113,8 +3615,10 @@ end;
 
 function TLuaFunction.Execute: Boolean;
 var
+  Access: IInterface;
   Res, I: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Res:=0;
   Result:=False;
   FLua.ClearLastError;
@@ -3266,8 +3770,10 @@ end;
 
 destructor TLuaClassBlueprint.Destroy;
 var
+  Access: IInterface;
   Table: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if RefId >= 0 then
   begin
     Table:=PushToStack;
@@ -3428,7 +3934,10 @@ end;
 
 
 function TLuaClassBlueprint.GetIndexProperties(Index: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:='';
 
   if (Index >= 0) AND (Index < FIndexProperties.Count) then
@@ -3527,12 +4036,18 @@ begin
 end;
 
 function TLuaClassBlueprint.GetMethodCount: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FMethods.Count;
 end;
 
 function TLuaClassBlueprint.GetMethods(Index: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:='';
 
   if (Index >= 0) AND (Index < FMethods.Count) then
@@ -3542,7 +4057,10 @@ begin
 end;
 
 function TLuaClassBlueprint.GetProperties(Index: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:='';
 
   if (Index >= 0) AND (Index < FProperties.Count) then
@@ -3552,26 +4070,40 @@ begin
 end;
 
 function TLuaClassBlueprint.GetIndexPropertyCount: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FIndexProperties.Count;
 end;
 
 function TLuaClassBlueprint.GetPropertyCount: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FProperties.Count;
 end;
 
 function TLuaClassBlueprint.HasMethod(AName: String): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=FindMethodIndex(AName) >= 0;
 end;
 
 function TLuaClassBlueprint.HasProperty(AName: String): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=(FindPropertyIndex(AName) >= 0) OR (FindIndexPropertyIndex(AName) >= 0);
 end;
 
 function TLuaClassBlueprint.Inherit(AName: String = ''): TLuaClassBlueprint;
+var
+  Access: IInterface;
 
   function CreateUID: String;
   begin
@@ -3580,6 +4112,7 @@ function TLuaClassBlueprint.Inherit(AName: String = ''): TLuaClassBlueprint;
 
 
 begin
+  Access:=AcquireLuaAccess(FLua);
   // If no name is supplied, generate one
   if Trim(AName) = '' then
   begin
@@ -3601,16 +4134,20 @@ begin
 end;
 
 class function TLuaClassBlueprint.IsRegistered(ALua: TLua; AName: String): Boolean;
+var
+  Access: IInterface;
 begin
   Result:=False;
 
   if Assigned(ALua) then
   begin
-    // Retrive value from global and check if it is a table
-    Result:=ALua.Stack.IsTable(ALua.Stack.GetGlobal(AName));
-
-    // Pop the retrived value
-    ALua.Stack.Pop;
+    Access:=AcquireLuaAccess(ALua);
+    ALua.Stack.GetGlobal(AName);
+    try
+      Result:=ALua.Stack.IsTable(-1);
+    finally
+      ALua.Stack.Pop;
+    end;
   end;
 end;
 
@@ -3626,7 +4163,10 @@ begin
 end;
 
 function TLuaClassBlueprint.Construct(AData: Pointer = nil): TLuaClass;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if IsRegistered(FLua, FName) then
@@ -3736,8 +4276,10 @@ end;
 
 procedure TLuaClassBlueprint.Register;
 var
+  Access: IInterface;
   Methods, MetaTable, MethodTable: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   if NOT IsRegistered(FLua, FName) then
   begin
     Methods:=PushToStack;
@@ -3809,8 +4351,10 @@ end;
 
 procedure TLuaClassBlueprint.AddMethod(AName: String; ACallback: TLuaClassMethodEvent);
 var
+  Access: IInterface;
   Item: MethodEntry;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Item.N:=AName;
   Item.T:=mtNative;
   Item.D:=ACallback;
@@ -3820,10 +4364,13 @@ end;
 
 procedure TLuaClassBlueprint.AddMethod(AName: String; AFunc: TLuaFunction);
 var
+  Access: IInterface;
   Item: MethodEntry;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Item.N:=AName;
   Item.T:=mtLua;
+  AFunc.RequireSameRuntime(FLua);
   Item.L:=AFunc.CopyToRef;
 
   AddOrReplaceMethod(Item);
@@ -3833,7 +4380,6 @@ procedure TLuaClassBlueprint.AddOrReplaceIndexProperty(AIndexPropertyEntry: Inde
 var
   IndexPropertyIndex: Integer;
 begin
-  FLua.CheckOwnerThread;
   IndexPropertyIndex:=FindIndexPropertyIndex(AIndexPropertyEntry.N);
 
   if IndexPropertyIndex >= 0 then
@@ -3851,7 +4397,6 @@ procedure TLuaClassBlueprint.AddOrReplaceMethod(AMethodEntry: MethodEntry);
 var
   MethodIndex: Integer;
 begin
-  FLua.CheckOwnerThread;
   MethodIndex:=FindMethodIndex(AMethodEntry.N);
 
   if MethodIndex >= 0 then
@@ -3869,7 +4414,6 @@ procedure TLuaClassBlueprint.AddOrReplaceProperty(APropertyEntry: PropertyEntry)
 var
   PropertyIndex: Integer;
 begin
-  FLua.CheckOwnerThread;
   PropertyIndex:=FindPropertyIndex(APropertyEntry.N);
 
   if PropertyIndex >= 0 then
@@ -3885,8 +4429,10 @@ end;
 
 procedure TLuaClassBlueprint.AddProperty(AName: String; AGet, ASet: TLuaClassPropertyEvent);
 var
+  Access: IInterface;
   Item: PropertyEntry;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Item.N:=AName;
   Item.G:=AGet;
   Item.S:=ASet;
@@ -3896,8 +4442,10 @@ end;
 
 procedure TLuaClassBlueprint.AddIndexProperty(AName: String; AGet, ASet: TLuaClassIndexPropertyEvent);
 var
+  Access: IInterface;
   Item: IndexPropertyEntry;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Item.N:=AName;
   Item.G:=AGet;
   Item.S:=ASet;
@@ -3906,8 +4454,10 @@ begin
 end;
 
 procedure TLuaClassBlueprint.DeleteIndexProperty(AIndex: Integer);
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   if (AIndex >= 0) AND (AIndex < FIndexProperties.Count) then
   begin
     FIndexProperties.Delete(AIndex);
@@ -3916,8 +4466,10 @@ begin
 end;
 
 procedure TLuaClassBlueprint.DeleteMethod(AIndex: Integer);
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   if (AIndex >= 0) AND (AIndex < FMethods.Count) then
   begin
     FMethods.Delete(AIndex);
@@ -3926,8 +4478,10 @@ begin
 end;
 
 procedure TLuaClassBlueprint.DeleteProperty(AIndex: Integer);
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   if (AIndex >= 0) AND (AIndex < FProperties.Count) then
   begin
     FProperties.Delete(AIndex);
@@ -3939,8 +4493,10 @@ end;
 
 destructor TLuaClass.Destroy;
 var
+  Access: IInterface;
   I: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   DetachFromLuaRuntime;
 
   FreeAndNil(FCallbackIds);
@@ -4034,8 +4590,10 @@ end;
 
 function TLuaClass.GetIndexProperties(Name: String): TLuaClassIndexProperty;
 var
+  Access: IInterface;
   Idx: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   Idx:=FIndexProperties.IndexOf(Name);
@@ -4047,8 +4605,10 @@ end;
 
 function TLuaClass.GetMethods(Name: String): TLuaClassMethod;
 var
+  Access: IInterface;
   Idx: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   Idx:=FMethods.IndexOf(Name);
@@ -4060,8 +4620,10 @@ end;
 
 function TLuaClassBlueprint.TryGetMethodType(AName: String; out AType: TLuaCallType): Boolean;
 var
+  Access: IInterface;
   Method: MethodEntry;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=GetMethod(AName, Method);
   if Result then
   begin
@@ -4077,14 +4639,19 @@ begin
 end;
 
 function TLuaClass.TryGetMethodType(AMethod: String; out AType: TLuaCallType): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=Assigned(FBlueprint) AND FBlueprint.TryGetMethodType(AMethod, AType);
 end;
 
 function TLuaClass.GetProperties(Name: String): TLuaClassProperty;
 var
+  Access: IInterface;
   Idx: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   Idx:=FProperties.IndexOf(Name);
@@ -4095,26 +4662,35 @@ begin
 end;
 
 function TLuaClass.HasMethod(AMethod: String): Boolean;
+var
+  MethodType: TLuaCallType;
 begin
-  Result:=Assigned(FBlueprint) AND FBlueprint.HasMethod(AMethod);
+  Result:=TryGetMethodType(AMethod, MethodType);
 end;
 
 function TLuaClass.HasNativeMethod(AMethod: String): Boolean;
 var
+  Access: IInterface;
   MethodType: TLuaCallType;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=TryGetMethodType(AMethod, MethodType) AND (MethodType = mtNative);
 end;
 
 function TLuaClass.HasLuaMethod(AMethod: String): Boolean;
 var
+  Access: IInterface;
   MethodType: TLuaCallType;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=TryGetMethodType(AMethod, MethodType) AND (MethodType = mtLua);
 end;
 
 function TLuaClass.Inherit(AMethod: String): TLuaClassMethodInvoker;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if Assigned(FBlueprint.Parent) AND FBlueprint.Parent.HasMethod(AMethod) then
@@ -4124,7 +4700,10 @@ begin
 end;
 
 function TLuaClass.Invoke(AMethod: String): TLuaClassMethodInvoker;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if HasMethod(AMethod) then
@@ -4499,8 +5078,11 @@ end;
 
 function TLuaClassMethodInvoker.Execute: Boolean;
 var
+  Access: IInterface;
+  Owner: TLua;
   Res, I, TopBefore: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Res:=0;
   Result:=False;
   FLua.ClearLastError;
@@ -4510,7 +5092,12 @@ begin
     CopyLuaResultValues(FArgs, FNativeArgs);
     FNativeResults.Clear;
 
-    FInvoker.E(FLua, FInvoker.C, FNativeMethod, FNativeArgs, FNativeResults);
+    Owner:=FLua.EnterCall;
+    try
+      FInvoker.E(FLua, FInvoker.C, FNativeMethod, FNativeArgs, FNativeResults);
+    finally
+      FLua.LeaveCall(Owner);
+    end;
 
     FResults.FValues.Clear;
     CopyLuaResultValues(FNativeResults, FResults);
@@ -4569,7 +5156,10 @@ begin
 end;
 
 destructor TLuaClassMethodInvoker.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FreeAndNil(FNativeResults);
   FreeAndNil(FNativeArgs);
   FreeAndNil(FNativeMethod);
@@ -4673,18 +5263,13 @@ begin
   end;
 end;
 
-procedure TLuaLibrary.BeforeDestruction;
-begin
-  if Assigned(FLua) then
-    FLua.CheckOwnerThread;
-  inherited;
-end;
-
 destructor TLuaLibrary.Destroy;
 var
+  Access: IInterface;
   I: Integer;
   Id: Int64;
 begin
+  Access:=AcquireLuaAccess(FLua);
   TLuaCallbackWrapper.Retire(FLua, FLuaIndexHandler);
 
   FLua.NotifyCleanup(Self, opRemove);
@@ -4779,8 +5364,10 @@ end;
 
 procedure TLuaLibrary.Register;
 var
+  Access: IInterface;
   I, Table, MetaTable: Integer;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Table:=FLua.Stack.NewTable;
 
   for I:=0 to FFunctions.Count - 1 do
@@ -4801,11 +5388,12 @@ end;
 
 procedure TLuaLibrary.AddConstant(AName: String; AValue: Variant);
 var
+  Access: IInterface;
   Existing: LibConstant;
   Pos: Integer;
   Entry: LibConstant;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   Entry.N:=AName;
   Entry.V:=AValue;
 
@@ -4821,10 +5409,11 @@ end;
 
 procedure TLuaLibrary.AddFunction(AName: String; ACallback: TLuaMethodEvent);
 var
+  Access: IInterface;
   Idx: Integer;
   Entry: LibFunction;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   Entry.N:=AName;
   Entry.C:=TLuaCallbackWrapper.New(FLua, ACallback).Id;
   FCallbackIds.Add(Entry.C);
@@ -4846,7 +5435,6 @@ constructor TLua.Create;
 begin
   inherited Create;
 
-  FOwnerThread:=CurrentLuaThreadId;
   FThreads:=TList<TLuaThread>.Create;
   FCallbacks:=TObjectDictionary<Int64, TObject>.Create([doOwnsValues]);
   FCleanupList:=TObjectList.Create;
@@ -4862,6 +5450,7 @@ begin
   FState:=lua_newstate(LuaDefaultAllocator, Self);
   if NOT Assigned(FState) then
     raise EOutOfMemory.Create('Could not allocate a Lua state.');
+  FStateMutex:=TLuaStateMutex.Create(FState);
   luaL_openlibs(FState);
 
   // Store this instance to the state
@@ -4877,19 +5466,24 @@ begin
   FStatus:=lssReady;
 end;
 
-constructor TLua.Create(AState: TLuaState);
+constructor TLua.Create(AState: TLuaState; const AMutex: ILuaStateMutex);
+var
+  Access: IInterface;
 begin
   inherited Create;
 
-  FOwnerThread:=CurrentLuaThreadId;
   FVolatile:=True;
   FState:=AState;
-  GetRefOwner.CheckOwnerThread;
+  if Assigned(AMutex) then
+    FStateMutex:=AMutex
+  else
+    FStateMutex:=TLuaStateMutex.Create(AState);
+  Access:=AcquireStateAccess(FStateMutex);
 
   FThreads:=TList<TLuaThread>.Create;
   FCleanupList:=TObjectList.Create;
   FScriptSource:=TStringList.Create;
-  FStack:=TLuaStack.Create(AState, GetRefOwner);
+  FStack:=TLuaStack.Create(AState, Self);
   FClassBlueprints:=TObjectList<TLuaClassBlueprint>.Create;
   FClassBlueprintLookup:=TLuaPlatform.NewHashedStringList(dupIgnore, False);
   FErrorHandlers:=TInterfaceList.Create;
@@ -4899,35 +5493,44 @@ begin
   FStatus:=lssReady;
 end;
 
-procedure TLua.CheckOwnerThread;
+function TLua.AcquireLock: IInterface;
 begin
-  CheckLuaThread(FOwnerThread);
+  Result:=AcquireStateAccess(FStateMutex, True);
 end;
 
 function TLua.GetState: TLuaState;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=FState;
   if NOT Assigned(Result) then
     raise ELuaThreadError.Create('The Lua state is closed.');
 end;
 
 function TLua.GetStack: TLuaStack;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=FStack;
 end;
 
 procedure TLua.BeforeDestruction;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if (FStatus = lssDestroy) OR (FActiveCalls <> 0) then
     raise ELuaThreadError.Create('The Lua state cannot be freed during execution or shutdown.');
   inherited;
 end;
 
 destructor TLua.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   FStatus:=lssDestroy;
 
   PreCleanup;
@@ -4955,7 +5558,6 @@ begin
   // Lua finalizers can still call published functions during lua_close.
   FreeAndNil(FCallbacks);
   FreeAndNil(FClassInheritor);
-  FreeAndNil(FTrackedRefs);
   FreeAndNil(FStack);
   FreeAndNil(FScriptSource);
   FreeAndNil(FErrorHandlers);
@@ -4964,19 +5566,23 @@ begin
 end;
 
 class function TLua.Acquire(AState: TLuaState): TLua;
+var
+  Mutex: ILuaStateMutex;
+  Access: IInterface;
 begin
+  Mutex:=TLuaStateMutex.Create(AState);
+  Access:=AcquireStateAccess(Mutex);
   Result:=FindOwnedLua(AState);
-  if (NOT Assigned(Result)) OR (Result.State <> AState) then
-  begin
-    Result:=TLua.Volatile(AState);
-  end;
+  if (NOT Assigned(Result)) OR (Result.FState <> AState) then
+    Result:=TLua.Create(AState, Mutex);
 end;
 
 function TLua.GetClasses(AName: String): TLuaClassBlueprint;
 var
+  Access: IInterface;
   Idx: Integer;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=nil;
   if NOT Assigned(FClassBlueprintLookup) then
     Exit;
@@ -4993,10 +5599,12 @@ end;
 
 function TLua.Execute: Boolean;
 var
+  Access: IInterface;
   Res: Integer;
   ScriptSource: AnsiString;
   ScriptName: AnsiString;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Res:=0;
   Result:=False;
   ClearLastError;
@@ -5045,11 +5653,13 @@ end;
 
 function TLua.ExecuteDirect(ASource: String): Boolean;
 var
+  Access: IInterface;
   Coroutine: TLuaState;
   RefId: Integer;
   Res: Integer;
   ContextName: String;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Res:=0;
   Coroutine:=lua_newthread(State);
   ClearLastError;
@@ -5075,7 +5685,7 @@ begin
         raise ELuaLoadException.Create('Cannot load string for script');
       end;
 
-      Res:=ProtectedLuaCall(GetRefOwner, Coroutine, 0, LUA_MULTRET, 0);
+      Res:=ProtectedLuaCall(Self, Coroutine, 0, LUA_MULTRET, 0);
 
       case Res of
         LUA_ERRRUN: raise ELuaExecuteException.Create('Runtime error');
@@ -5109,9 +5719,10 @@ end;
 
 function TLua.GetFunctions(Name: String): TLuaFunction;
 var
+  Access: IInterface;
   Idx: Integer;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=nil;
 
   if NOT Assigned(FFunctions) then
@@ -5123,14 +5734,23 @@ begin
 end;
 
 function TLua.GetGlobals(Name: String): Variant;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Stack.GetGlobal(Name);
-  Result:=Stack.ToVariant(-1);
+  try
+    Result:=Stack.ToVariant(-1);
+  finally
+    Stack.Pop;
+  end;
 end;
 
 function TLua.GetTables(Name: String): TLuaTable;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FCleanupList) then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5151,7 +5771,10 @@ begin
 end;
 
 function TLua.LoadSource(AFileName: String): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=False;
   ClearLastError;
 
@@ -5186,8 +5809,10 @@ begin
 end;
 
 function TLua.NewValue(AValue: Variant; AName: String = ''): TLuaValue;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FCleanupList) then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5208,8 +5833,10 @@ begin
 end;
 
 function TLua.NewClass(AName: String): TLuaClassBlueprint;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FClassBlueprints) then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5225,8 +5852,10 @@ begin
 end;
 
 function TLua.NewLibrary(AName: String): TLuaLibrary;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FCleanupList) then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5240,8 +5869,10 @@ begin
 end;
 
 function TLua.NewTable(AName: String = ''): TLuaTable;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FCleanupList) then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5255,8 +5886,10 @@ begin
 end;
 
 function TLua.NewThread: TLuaThread;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if FStatus = lssDestroy then
     raise ELuaThreadError.Create('The Lua state is closing.');
 
@@ -5264,7 +5897,10 @@ begin
 end;
 
 procedure TLua.NotifyCleanup(ASubject: TObject; AOperation: TOperation);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   if Assigned(FCleanupList) then
   begin
     case AOperation of
@@ -5299,42 +5935,59 @@ begin
       FClassBlueprints[I].CleanupInstances;
 end;
 
-function TLua.PushAndUnref(ARefId: Integer): Integer;
+function TLua.PushTrackedRef(ARefId: Integer; ARelease: Boolean): Integer;
 var
-  Refs: TDictionary<Integer, Boolean>;
+  Access: IInterface;
+  Tracked: Boolean;
 begin
-  Refs:=GetRefOwner.FTrackedRefs;
-  if Assigned(Refs) AND Refs.ContainsKey(ARefId) then
+  Access:=AcquireStateAccess(FStateMutex);
+  Tracked:=False;
+  if lua_rawgetp(FState, LUA_REGISTRYINDEX, @TrackedRefsKey) = LUA_TTABLE then
   begin
-    Refs.Remove(ARefId);
-    Result:=Stack.RawGetI(LUA_REGISTRYINDEX, ARefId);
-    Stack.UnRef(LUA_REGISTRYINDEX, ARefId);
-  end else
-  begin
-    Result:=Stack.PushNil;
+    lua_rawgeti(FState, -1, ARefId);
+    Tracked:=lua_toboolean(FState, -1);
+    lua_pop(FState, 1);
+    if Tracked AND ARelease then
+    begin
+      lua_pushnil(FState);
+      lua_rawseti(FState, -2, ARefId);
+    end;
   end;
+  lua_pop(FState, 1);
+
+  if Tracked then
+  begin
+    Result:=Stack.RawGetI(LUA_REGISTRYINDEX, ARefId);
+    if ARelease then
+      Stack.UnRef(LUA_REGISTRYINDEX, ARefId);
+  end else
+    Result:=Stack.PushNil;
+end;
+
+function TLua.PushAndUnref(ARefId: Integer): Integer;
+begin
+  Result:=PushTrackedRef(ARefId, True);
 end;
 
 function TLua.PushRef(ARefId: Integer): Integer;
-var
-  Refs: TDictionary<Integer, Boolean>;
 begin
-  Refs:=GetRefOwner.FTrackedRefs;
-  if Assigned(Refs) AND Refs.ContainsKey(ARefId) then
-    Result:=Stack.RawGetI(LUA_REGISTRYINDEX, ARefId)
-  else
-    Result:=Stack.PushNil;
+  Result:=PushTrackedRef(ARefId, False);
 end;
 
 procedure TLua.RegisterCFunction(AName: String; AFunc: TLuaCFunctionEvent);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_register(State, PAnsiChar(AnsiString(AName)), AFunc);
 end;
 
 procedure TLua.RegisterFunction(AName: String; AFunc: TLuaFunctionEvent);
 var
+  Access: IInterface;
   Wrapper: TLuaCallbackWrapper;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Wrapper:=TLuaCallbackWrapper.New(Self, AFunc);
   TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
   Stack.SetGlobal(AName);
@@ -5342,8 +5995,10 @@ end;
 
 procedure TLua.RegisterMethod(AName: String; AMethod: TLuaMethodEvent);
 var
+  Access: IInterface;
   Wrapper: TLuaCallbackWrapper;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Wrapper:=TLuaCallbackWrapper.New(Self, AMethod);
   TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
   Stack.SetGlobal(AName);
@@ -5351,37 +6006,49 @@ end;
 
 procedure TLua.RegisterProcedure(AName: String; AProc: TLuaProcedure);
 var
+  Access: IInterface;
   Wrapper: TLuaCallbackWrapper;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Wrapper:=TLuaCallbackWrapper.New(Self, AProc);
   TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
   Stack.SetGlobal(AName);
 end;
 
 procedure TLua.SetGlobals(Name: String; const Value: Variant);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Stack.PushVariant(Value);
   Stack.SetGlobal(Name);
 end;
 
 procedure TLua.SetScriptSource(const Value: TStrings);
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   FScriptSource.Assign(Value);
 end;
 
 procedure TLua.SetScriptText(const Value: String);
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   FScriptSource.Text:=Value;
 end;
 
 procedure TLua.SetTables(Name: String; const Value: TLuaTable);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   // Push, if assigned, the table! Otherwise nil
   if Assigned(Value) then
   begin
-    Value.PushToStack;
+    Value.PushOnto(Self);
   end else
   begin
     Stack.PushNil;
@@ -5397,7 +6064,6 @@ var
   Handler: ILuaErrorHandler;
   Owner: TLua;
 begin
-  Owner:=GetRefOwner;
   FLastErrorName:=AException.Name;
   FLastErrorCode:=AException.Code;
   FLastErrorMessage:=AException.Message;
@@ -5407,7 +6073,7 @@ begin
   for I:=0 to High(Handlers) do
     Handlers[I]:=ILuaErrorHandler(FErrorHandlers[I]);
 
-  Inc(Owner.FActiveCalls);
+  Owner:=EnterCall;
   try
     for Handler in Handlers do
     begin
@@ -5418,37 +6084,91 @@ begin
         Handler.OnScriptExecutionError(AException.Name, AException.Message, AException.Code, AException.LuaMessage);
     end;
   finally
-    Dec(Owner.FActiveCalls);
+    LeaveCall(Owner);
   end;
 end;
 
 function TLua.GetRefOwner: TLua;
 var
+  Access: IInterface;
   Owner: TLua;
 begin
-  CheckOwnerThread;
   Result:=Self;
-
   if FVolatile then
   begin
+    Access:=AcquireStateAccess(FStateMutex);
     Owner:=FindOwnedLua(State);
     if Assigned(Owner) then
-    begin
-      Owner.CheckOwnerThread;
       Result:=Owner;
-    end;
   end;
 end;
 
-function TLua.GetScriptText: String;
+function TLua.GetLastErrorCode: Integer;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorCode;
+end;
+
+function TLua.GetLastErrorName: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorName;
+end;
+
+function TLua.GetLastErrorMessage: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorMessage;
+end;
+
+function TLua.GetLastErrorLuaMessage: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorLuaMessage;
+end;
+
+function TLua.GetMemoryUsage: NativeInt;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FMemoryUsage;
+end;
+
+function TLua.GetScriptName: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FScriptName;
+end;
+
+procedure TLua.SetScriptName(const AName: String);
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  FScriptName:=AName;
+end;
+
+function TLua.GetScriptText: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=FScriptSource.Text;
 end;
 
 procedure TLua.ClearLastError;
 begin
-  CheckOwnerThread;
   FLastErrorCode:=LUA_OK;
   FLastErrorName:='';
   FLastErrorMessage:='';
@@ -5456,8 +6176,10 @@ begin
 end;
 
 function TLua.IntroduceFunction(AName: String): Boolean;
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=False;
   if NOT Assigned(FFunctions) then
     Exit;
@@ -5476,8 +6198,10 @@ begin
 end;
 
 procedure TLua.RegisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if FErrorHandlers.IndexOf(AErrorHandler) < 0 then
   begin
     FErrorHandlers.Add(AErrorHandler);
@@ -5485,8 +6209,10 @@ begin
 end;
 
 procedure TLua.UnregisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
+var
+  Access: IInterface;
 begin
-  CheckOwnerThread;
+  Access:=AcquireStateAccess(FStateMutex);
   if FErrorHandlers.IndexOf(AErrorHandler) >= 0 then
   begin
     FErrorHandlers.Remove(AErrorHandler);
@@ -5499,13 +6225,13 @@ constructor TLuaThread.Create(ALua: TLua);
 begin
   inherited Create;
 
-  ALua.CheckOwnerThread;
   FLua:=ALua;
+  FStateMutex:=ALua.FStateMutex;
   FRefId:=LUA_NOREF;
   FThread:=lua_newthread(FLua.State);
   FRefId:=luaL_ref(FLua.State, LUA_REGISTRYINDEX);
 
-  FStack:=TLuaStack.Create(FThread, FLua.GetRefOwner);
+  FStack:=TLuaStack.Create(FThread, FLua);
   FLua.FThreads.Add(Self);
 end;
 
@@ -5513,8 +6239,8 @@ constructor TLuaThread.Create(ALua: TLua; AStackIdx: Integer);
 begin
   inherited Create;
 
-  ALua.CheckOwnerThread;
   FLua:=ALua;
+  FStateMutex:=ALua.FStateMutex;
   FRefId:=LUA_NOREF;
 
   FThread:=FLua.Stack.ToThread(AStackIdx);
@@ -5523,19 +6249,15 @@ begin
 
   FLua.Stack.PushValue(AStackIdx);
   FRefId:=FLua.Stack.Ref(LUA_REGISTRYINDEX);
-  FStack:=TLuaStack.Create(FThread, FLua.GetRefOwner);
+  FStack:=TLuaStack.Create(FThread, FLua);
   FLua.FThreads.Add(Self);
 end;
 
-procedure TLuaThread.BeforeDestruction;
-begin
-  if Assigned(FLua) then
-    FLua.CheckOwnerThread;
-  inherited;
-end;
-
 destructor TLuaThread.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Detach(True);
   FreeAndNil(FStack);
 
@@ -5566,13 +6288,14 @@ end;
 
 function TLuaThread.Execute(AString: String): Boolean;
 var
+  Access: IInterface;
   Res: Integer;
   ContextName: String;
   E: ELuaException;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   if NOT Assigned(FLua) then
     raise ELuaThreadError.Create('The Lua coroutine is closed.');
-  FLua.CheckOwnerThread;
 
   Result:=False;
   Res:=0;
@@ -5635,6 +6358,38 @@ begin
   end;
 end;
 
+function TLuaThread.GetLastErrorCode: Integer;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorCode;
+end;
+
+function TLuaThread.GetLastErrorName: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorName;
+end;
+
+function TLuaThread.GetLastErrorCategory: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorCategory;
+end;
+
+function TLuaThread.GetLastErrorLuaMessage: String;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireStateAccess(FStateMutex);
+  Result:=FLastErrorLuaMessage;
+end;
+
 { TLuaStack }
 
 constructor TLuaStack.Create(AState: TLuaState; AOwner: TLua);
@@ -5642,13 +6397,15 @@ begin
   inherited Create;
 
   FState:=AState;
-  FOwnerThread:=CurrentLuaThreadId;
   FOwner:=AOwner;
+  if Assigned(AOwner) then
+    FStateMutex:=AOwner.FStateMutex
+  else
+    FStateMutex:=TLuaStateMutex.Create(AState);
 end;
 
 function TLuaStack.CheckedState: TLuaState;
 begin
-  CheckLuaThread(FOwnerThread);
   Result:=FState;
   if NOT Assigned(Result) then
     raise ELuaThreadError.Create('The Lua stack is closed.');
@@ -5656,8 +6413,10 @@ end;
 
 procedure TLuaStack.DumpToStdOut;
 var
+  Access: IInterface;
   I: Integer;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   for I:=1 to Top do
   begin
     WriteLn(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(CheckedState, I)] + '): ' + VarToStrDef(luaL_tovariant(CheckedState, I), '')));
@@ -5665,74 +6424,116 @@ begin
 end;
 
 procedure TLuaStack.CopyTable(ASource, ADest, AMeta: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   luaL_copytable(CheckedState, ASource, ADest, AMeta);
 end;
 
 function TLuaStack.GetGlobal(AName: String): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_getglobal(CheckedState, PAnsiChar(AnsiString(AName)));
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.GetMetaTable(AName: String): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   luaL_getmetatable(CheckedState, PAnsiChar(AnsiString(AName)));
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.IsBoolean(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isboolean(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNumber(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isnumber(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsFunction(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isfunction(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsInteger(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isinteger(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNil(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isnil(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNone(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isnone(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsPointer(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_islightuserdata(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsString(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isstring(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsTable(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_istable(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsThread(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_isthread(CheckedState, AIndex);
 end;
 
 function TLuaStack.NewMetaTable(AName: String): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=-1;
 
   if luaL_newmetatable(CheckedState, PAnsiChar(AnsiString(AName))) <> 0 then
@@ -5742,20 +6543,28 @@ begin
 end;
 
 function TLuaStack.NewTable: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_newtable(CheckedState);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.Next(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_next(CheckedState, AIndex) <> 0;
 end;
 
 procedure TLuaStack.DumpToDebugOut;
 var
+  Access: IInterface;
   I: Integer;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   for I:=1 to Top do
   begin
     if lua_type(CheckedState, I) IN [LUA_TNIL, LUA_TBOOLEAN, LUA_TNUMBER, LUA_TSTRING] then
@@ -5769,188 +6578,293 @@ begin
 end;
 
 function TLuaStack.PCall(AArgsCount, AResultCount, AErrorFuncIdx: Integer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=ProtectedLuaCall(FOwner, CheckedState, AArgsCount, AResultCount, AErrorFuncIdx);
 end;
 
 procedure TLuaStack.Pop(ACount: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pop(CheckedState, ACount);
 end;
 
 function TLuaStack.PushBoolean(AValue: Boolean): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushboolean(CheckedState, AValue);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushNumber(AValue: Double): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushnumber(CheckedState, AValue);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushFunction(AValue: TLuaCallbackHandle): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushcfunction(CheckedState, TLuaPlatform.CFunction(AValue));
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushInteger(AValue: Int64): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushinteger(CheckedState, AValue);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushNil: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushnil(CheckedState);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushPointer(AValue: Pointer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushlightuserdata(CheckedState, AValue);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushString(AValue: String): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushliteral(CheckedState, PAnsiChar(AnsiString(AValue)));
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushValue(AIndex: Integer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_pushvalue(CheckedState, AIndex);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushVariant(AValue: Variant): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   luaL_pushvariant(CheckedState, AValue);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.RawGet(AIndex: Integer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_rawget(CheckedState, AIndex);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.RawGetI(AIndex: Integer; AKey: NativeInt): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_rawgeti(CheckedState, AIndex, AKey);
   Result:=lua_gettop(CheckedState);
 end;
 
 procedure TLuaStack.RawSet(AIndex: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_rawset(CheckedState, AIndex);
 end;
 
 procedure TLuaStack.RawSetI(AIndex: Integer; AKey: NativeInt);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_rawseti(CheckedState, AIndex, AKey);
 end;
 
 function TLuaStack.Ref(ATable: Integer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=luaL_ref(CheckedState, ATable);
 end;
 
 procedure TLuaStack.Remove(AIndex: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_remove(CheckedState, AIndex);
 end;
 
 procedure TLuaStack.SetField(ATableIndex: Integer; AName: String);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_setfield(CheckedState, ATableIndex, PAnsiChar(AnsiString(AName)));
 end;
 
 procedure TLuaStack.SetFuncs(AFuncs: TLuaReg; ANumUpvalues: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   luaL_setfuncs(CheckedState, AFuncs, ANumUpvalues);
 end;
 
 procedure TLuaStack.SetGlobal(AName: String);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_setglobal(CheckedState, PAnsiChar(AnsiString(AName)));
 end;
 
 procedure TLuaStack.SetMetaTable(AObjectIndex: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_setmetatable(CheckedState, AObjectIndex);
 end;
 
 procedure TLuaStack.SetTable(AIndex: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   lua_settable(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToBoolean(AIndex: Integer): Boolean;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_toboolean(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToNumber(AIndex: Integer): Double;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_tonumber(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToFunction(AIndex: Integer): TLuaCFunctionEvent;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_tocfunction(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToInteger(AIndex: Integer): Int64;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_tointeger(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToPointer(AIndex: Integer): Pointer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_topointer(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToString(AIndex: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=String(StrPas(lua_tostring(CheckedState, AIndex)));
 end;
 
 function TLuaStack.ToThread(AIndex: Integer): TLuaState;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_tothread(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToVariant(AIndex: Integer): Variant;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=luaL_tovariant(CheckedState, AIndex);
 end;
 
 function TLuaStack.Top: Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.Typ(AIndex: Integer): Integer;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=lua_type(CheckedState, AIndex);
 end;
 
 function TLuaStack.TypAsName(AIndex: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=LUA_TYPES[lua_type(CheckedState, AIndex)];
 end;
 
 function TLuaStack.TypName(AIndex: Integer): String;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   Result:=String(StrPas(lua_typename(CheckedState, Typ(AIndex))));
 end;
 
 procedure TLuaStack.UnRef(ATable, ARefId: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireStateAccess(FStateMutex);
   luaL_unref(CheckedState, ATable, ARefId);
 end;
 
@@ -5968,7 +6882,10 @@ begin
 end;
 
 destructor TLuaArgs.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FreeAndNil(FValues);
 
   inherited;
@@ -6013,9 +6930,27 @@ begin
   end;
 end;
 
-function TLuaArgs.GetValue(Index: Integer): TLuaValue;
+function TLuaArgs.GetCount: Integer;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
+  Result:=FCount;
+end;
+
+procedure TLuaArgs.SetCount(ACount: Integer);
+var
+  Access: IInterface;
+begin
+  Access:=AcquireLuaAccess(FLua);
+  FCount:=ACount;
+end;
+
+function TLuaArgs.GetValue(Index: Integer): TLuaValue;
+var
+  Access: IInterface;
+begin
+  Access:=AcquireLuaAccess(FLua);
   Result:=nil;
 
   if (Index >= 0) AND (Index < FValues.Count) then
@@ -6025,8 +6960,10 @@ begin
 end;
 
 procedure TLuaArgs.Purge(AIndex: Integer);
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   if (AIndex >= 0) AND (AIndex < FValues.Count) then
   begin
     try
@@ -6051,9 +6988,10 @@ end;
 
 function TLuaArgs.Check(ATypes: Array of TLuaType; AExactLength: Boolean = True): Boolean;
 var
+  Access: IInterface;
   I: Integer;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   Result:=False;
 
   if (AExactLength AND (FCount = Length(ATypes))) OR (NOT AExactLength AND (FCount >= Length(ATypes))) then
@@ -6094,15 +7032,20 @@ begin
 end;
 
 destructor TLuaResults.Destroy;
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FreeAndNil(FValues);
 
   inherited;
 end;
 
 procedure TLuaResults.Clear;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   FValues.Clear;
 end;
 
@@ -6131,64 +7074,106 @@ begin
 end;
 
 function TLuaResults.GetCount: Integer;
+var
+  Access: IInterface;
 begin
-  FLua.CheckOwnerThread;
+  Access:=AcquireLuaAccess(FLua);
   Result:=FValues.Count;
 end;
 
 procedure TLuaResults.PushBool(AValue: Boolean);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromValue(FLua, AValue));
 end;
 
 procedure TLuaResults.PushByRefId(ARefId: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromRefId(FLua, ARefId));
 end;
 
 procedure TLuaResults.PushByStack(AIndex: Integer);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromStackValue(FLua, AIndex));
 end;
 
 procedure TLuaResults.PushClass(AValue: TLuaClass);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
+  AValue.RequireSameRuntime(FLua);
   FValues.Add(TLuaValue.FromRefId(FLua, AValue.RefId));
 end;
 
 procedure TLuaResults.PushFloat(AValue: Double);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromValue(FLua, AValue));
 end;
 
 procedure TLuaResults.PushInt(AValue: Int64);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromValue(FLua, AValue));
 end;
 
 procedure TLuaResults.PushNil;
 var
+  Access: IInterface;
   Value: TLuaValue;
 begin
+  Access:=AcquireLuaAccess(FLua);
   Value:=TLuaValue.Clear(FLua);
   Value.SetNil;
   FValues.Add(Value);
 end;
 
 procedure TLuaResults.PushStr(AValue: String);
+var
+  Access: IInterface;
 begin
+  Access:=AcquireLuaAccess(FLua);
   FValues.Add(TLuaValue.FromValue(FLua, AValue));
 end;
 
 procedure TLuaResults.PushValue(AValue: TLuaValue);
+var
+  Access: IInterface;
+  Cloned: TLuaValue;
 begin
-  if Assigned(AValue) then
-  begin
-    FValues.Add(CloneLuaValueForLua(FLua, AValue));
-  end else
+  if NOT Assigned(AValue) then
   begin
     PushNil;
+    Exit;
+  end;
+  Cloned:=CloneLuaValueForLua(FLua, AValue, Access);
+  try
+    FValues.Add(Cloned);
+  except
+    Cloned.Free;
+    raise;
   end;
 end;
+
+initialization
+  RuntimeSectionsLock:=TCriticalSection.Create;
+  RuntimeSections:=TDictionary<Pointer, TLuaSharedSection>.Create;
+
+finalization
+  RuntimeSections.Free;
+  RuntimeSectionsLock.Free;
 
 end.
