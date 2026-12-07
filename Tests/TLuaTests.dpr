@@ -7,6 +7,9 @@ program TLuaTests;
 {$ENDIF}
 
 uses
+  {$IF DEFINED(FPC) AND DEFINED(UNIX)}cthreads,{$ENDIF}
+  Classes,
+  SyncObjs,
   SysUtils,
   Math,
   Variants,
@@ -14,15 +17,43 @@ uses
   Lua,
   LuaAPI;
 
+const
+  CallbackFailurePrefix = 'Delphi callback probe, 100%: ';
+  CallbackFailureTailLength = 4096;
+
 type
   ETestFailure = class(Exception);
 
   TTestProc = procedure of object;
 
+  TCallbackCloseContext = record
+    OtherState: TLua;
+    Status: Integer;
+    RegisteredSum: Double;
+  end;
+
+  TReferenceWorker = class(TThread)
+  public
+    StartGate: TEvent;
+  protected
+    procedure Execute; override;
+  end;
+
+  TForeignLuaWorker = class(TThread)
+  public
+    LuaState: TLua;
+    LuaStack: TLuaStack;
+    Coroutine: TLuaThread;
+    RejectedCalls: Integer;
+  protected
+    procedure Execute; override;
+  end;
+
   TErrorHandler = class(TInterfacedObject, ILuaErrorHandler)
   public
     LoadCount: Integer;
     ExecutionCount: Integer;
+    UnregisterOnError: TLua;
     LastName: string;
     LastMessage: string;
     LastCode: Integer;
@@ -37,6 +68,7 @@ type
     FAssertionCount: Integer;
     FBaseSpeakCount: Integer;
     FConstructed: Boolean;
+    FLibraryToFree: TLuaLibrary;
     FProxyMethodCount: Integer;
     FProxyReleaseCount: Integer;
     FStoredName: string;
@@ -47,24 +79,34 @@ type
     procedure AssertEqual(AExpected, AActual: Boolean; const AMessage: string); overload;
     procedure RunTest(const AName: string; ATest: TTestProc);
     procedure SumFunction(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+    procedure ReturnNil(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+    procedure RaiseInCallback(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure LibraryJoin(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure LibraryJoinReplacement(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+    procedure FreeRunningLibrary(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure InvokeAttachFromArgs(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
     procedure ProxyLifetimePing(Sender: TLua; Clazz: TLuaClass; Method: TLuaClassMethod; Args: TLuaArgs; Results: TLuaResults);
     procedure ProxyLifetimeRelease(Sender: TLua; Clazz: TLuaClass; var UserClass: TObject);
     procedure BaseSpeak(Sender: TLua; Clazz: TLuaClass; Method: TLuaClassMethod; Args: TLuaArgs; Results: TLuaResults);
+    procedure RaiseInConstruction(Sender: TLua; Blueprint: TLuaClassBlueprint; Args: TLuaArgs; var UserClass: TObject; var Allow: Boolean);
     procedure GreeterConstruct(Sender: TLua; Blueprint: TLuaClassBlueprint; Args: TLuaArgs; var UserClass: TObject; var Allow: Boolean);
     procedure GreeterDescribe(Sender: TLua; Clazz: TLuaClass; Method: TLuaClassMethod; Args: TLuaArgs; Results: TLuaResults);
     procedure GreeterNameGet(Sender: TLua; Clazz: TLuaClass; Prop: TLuaClassProperty; Value: TLuaValue);
     procedure GreeterNameSet(Sender: TLua; Clazz: TLuaClass; Prop: TLuaClassProperty; Value: TLuaValue);
     procedure TestGlobalsAndExecuteDirect;
     procedure TestRegisteredFunction;
+    procedure TestNilResults;
+    procedure TestDelphiCallbackException;
+    procedure TestCallbackFinalizerLifetime;
     procedure TestIntroduceFunction;
     procedure TestTables;
     procedure TestLibraries;
     procedure TestThreads;
+    procedure TestThreadOwnership;
+    procedure TestIndependentReferences;
     procedure TestMultibyteScriptText;
     procedure TestErrorHandling;
+    procedure TestErrorHandlerUnregister;
     procedure TestLoadSource;
     procedure TestInheritance;
     procedure TestCallbackArgTableInvoke;
@@ -75,6 +117,107 @@ type
   public
     procedure Run;
   end;
+
+function RejectClosingActiveState(L: TLuaState): Integer; cdecl;
+var
+  LuaState: TLua;
+begin
+  LuaState:=TLua(lua_touserdata(L, lua_upvalueindex(1)));
+  try
+    LuaState.Free;
+    Result:=0;
+  except
+    on ELuaThreadError do
+    begin
+      lua_pushboolean(L, True);
+      Result:=1;
+    end;
+  end;
+end;
+
+function CloseOtherStateDuringFinalizer(L: TLuaState): Integer; cdecl;
+var
+  Context: ^TCallbackCloseContext;
+begin
+  Context:=lua_touserdata(L, lua_upvalueindex(1));
+  FreeAndNil(Context^.OtherState);
+
+  lua_getglobal(L, 'deferred_gc');
+  Context^.Status:=lua_pcall(L, 0, 0, 0);
+  if Context^.Status = LUA_OK then
+  begin
+    lua_getglobal(L, 'shutdown_sum');
+    lua_pushnumber(L, 1.25);
+    lua_pushnumber(L, 2.5);
+    Context^.Status:=lua_pcall(L, 2, 1, 0);
+    if Context^.Status = LUA_OK then
+      Context^.RegisteredSum:=lua_tonumber(L, -1);
+  end;
+  Result:=0;
+end;
+
+procedure TReferenceWorker.Execute;
+var
+  LuaState: TLua;
+  Value: TLuaValue;
+  I, RefId: Integer;
+begin
+  LuaState:=TLua.Create;
+  try
+    Value:=LuaState.NewValue(793);
+    if StartGate.WaitFor(10000) <> wrSignaled then
+      raise ETestFailure.Create('The reference workers did not start.');
+
+    for I:=1 to 2000 do
+    begin
+      RefId:=Value.CopyToRef;
+      LuaState.PushRef(RefId);
+      if LuaState.Stack.ToInteger(-1) <> 793 then
+        raise ETestFailure.Create('PushRef lost a live reference.');
+      LuaState.Stack.Pop;
+
+      LuaState.PushAndUnref(RefId);
+      if LuaState.Stack.ToInteger(-1) <> 793 then
+        raise ETestFailure.Create('PushAndUnref lost a live reference.');
+      LuaState.Stack.Pop;
+
+      LuaState.PushRef(RefId);
+      if NOT LuaState.Stack.IsNil(-1) then
+        raise ETestFailure.Create('A consumed reference remained usable.');
+      LuaState.Stack.Pop;
+    end;
+  finally
+    LuaState.Free;
+  end;
+end;
+
+procedure TForeignLuaWorker.Execute;
+begin
+  try
+    LuaState.ExecuteDirect('unexpected = true');
+  except
+    on ELuaThreadError do Inc(RejectedCalls);
+  end;
+
+  try
+    LuaStack.PushInteger(42);
+  except
+    on ELuaThreadError do Inc(RejectedCalls);
+  end;
+
+  try
+    Coroutine.Execute('unexpected = true');
+  except
+    on ELuaThreadError do Inc(RejectedCalls);
+  end;
+
+  try
+    LuaState.Free;
+    LuaState:=nil;
+  except
+    on ELuaThreadError do Inc(RejectedCalls);
+  end;
+end;
 
 procedure TErrorHandler.OnScriptLoadError(Name, Message: WideString; Code: Integer; LuaMessage: WideString);
 begin
@@ -88,6 +231,8 @@ end;
 procedure TErrorHandler.OnScriptExecutionError(Name, Message: WideString; Code: Integer; LuaMessage: WideString);
 begin
   Inc(ExecutionCount);
+  if Assigned(UnregisterOnError) then
+    UnregisterOnError.UnregisterErrorHandler(Self);
   LastName:=Name;
   LastMessage:=Message;
   LastCode:=Code;
@@ -143,6 +288,19 @@ begin
   Results.PushFloat(Args[0].AsFloat + Args[1].AsFloat);
 end;
 
+procedure TLuaRegressionSuite.ReturnNil(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+begin
+  Results.PushNil;
+  Results.PushValue(nil);
+  Results.PushValue(Args[0]);
+end;
+
+procedure TLuaRegressionSuite.RaiseInCallback(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+begin
+  Results.PushInt(17);
+  raise Exception.Create(CallbackFailurePrefix + StringOfChar('x', CallbackFailureTailLength));
+end;
+
 procedure TLuaRegressionSuite.LibraryJoin(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
 begin
   AssertTrue(Args.Check([ltString, ltString]), 'cfg.join should receive two strings.');
@@ -153,6 +311,12 @@ procedure TLuaRegressionSuite.LibraryJoinReplacement(Sender: TLua; Args: TLuaArg
 begin
   AssertTrue(Args.Check([ltString, ltString]), 'cfg.join replacement should receive two strings.');
   Results.PushStr(UpperCase(Args[0].AsStr) + '|' + UpperCase(Args[1].AsStr));
+end;
+
+procedure TLuaRegressionSuite.FreeRunningLibrary(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
+begin
+  FreeAndNil(FLibraryToFree);
+  Results.PushInt(17);
 end;
 
 procedure TLuaRegressionSuite.InvokeAttachFromArgs(Sender: TLua; Args: TLuaArgs; Results: TLuaResults);
@@ -187,6 +351,11 @@ procedure TLuaRegressionSuite.BaseSpeak(Sender: TLua; Clazz: TLuaClass; Method: 
 begin
   Inc(FBaseSpeakCount);
   Results.PushStr('base');
+end;
+
+procedure TLuaRegressionSuite.RaiseInConstruction(Sender: TLua; Blueprint: TLuaClassBlueprint; Args: TLuaArgs; var UserClass: TObject; var Allow: Boolean);
+begin
+  raise Exception.Create('Delphi constructor probe');
 end;
 
 procedure TLuaRegressionSuite.GreeterConstruct(Sender: TLua; Blueprint: TLuaClassBlueprint; Args: TLuaArgs; var UserClass: TObject; var Allow: Boolean);
@@ -249,6 +418,122 @@ begin
     );
   finally
     LuaState.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestNilResults;
+var
+  LuaState: TLua;
+begin
+  LuaState:=TLua.Create;
+  try
+    LuaState.RegisterMethod('return_nil', ReturnNil);
+    LuaState.Stack.PushPointer(nil);
+    LuaState.Stack.SetGlobal('null_pointer');
+
+    AssertTrue(
+      LuaState.ExecuteDirect(
+        'local r = table.pack(return_nil(null_pointer)); ' +
+        'assert(r.n == 3); ' +
+        'assert(r[1] == nil and not r[1]); ' +
+        'assert(r[2] == nil and not r[2]); ' +
+        'assert(type(r[3]) == "userdata" and r[3] == null_pointer and r[3])'
+      ),
+      'Callback nil results should be falsey and remain distinct from a null pointer.'
+    );
+  finally
+    LuaState.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestDelphiCallbackException;
+var
+  LuaState: TLua;
+  Lib: TLuaLibrary;
+  Blueprint: TLuaClassBlueprint;
+  StackTop: Integer;
+  Expected: String;
+begin
+  LuaState:=TLua.Create;
+  try
+    Expected:=CallbackFailurePrefix + StringOfChar('x', CallbackFailureTailLength);
+    LuaState.RegisterMethod('raise_in_callback', RaiseInCallback);
+    Lib:=LuaState.NewLibrary('audit');
+    Lib.AddFunction('fail', RaiseInCallback);
+    Lib.Register;
+
+    StackTop:=LuaState.Stack.Top;
+    LuaState.ScriptText:=
+      'local r = table.pack(pcall(audit.fail)); ' +
+      'assert(r.n == 2 and r[1] == false); ' +
+      'assert(r[2] == "Delphi callback probe, 100%: " .. string.rep("x", 4096))';
+    AssertTrue(LuaState.Execute, 'Lua pcall should catch a Delphi library callback exception.');
+    AssertEqual(StackTop, LuaState.Stack.Top, 'A caught callback error must leave the caller stack balanced.');
+
+    LuaState.ScriptText:='raise_in_callback(); script_continued = true';
+    AssertTrue(NOT LuaState.Execute, 'An uncaught callback exception should stop the script.');
+    AssertEqual(LUA_ERRRUN, LuaState.LastErrorCode, 'A callback exception should be a Lua runtime error.');
+    AssertEqual(Expected, LuaState.LastErrorLuaMessage, 'The Delphi exception message should reach the Lua caller.');
+    AssertEqual(StackTop, LuaState.Stack.Top, 'An uncaught callback error must leave the caller stack balanced.');
+
+    LuaState.ScriptText:='assert(script_continued == nil); assert(pcall(function() return 42 end))';
+    AssertTrue(LuaState.Execute, 'The same Lua state should remain usable after the callback error.');
+    AssertEqual(StackTop, LuaState.Stack.Top, 'The recovery script should leave the caller stack balanced.');
+
+    AssertTrue(NOT LuaState.ExecuteText('audit.fail()'), 'A callback on a temporary coroutine should raise a Lua error.');
+    AssertEqual(Expected, LuaState.LastErrorLuaMessage, 'A temporary coroutine should preserve the callback error.');
+    AssertTrue(LuaState.ExecuteText('assert(6 * 7 == 42)'), 'The state should remain usable after a coroutine callback error.');
+
+    FProxyReleaseCount:=0;
+    Blueprint:=LuaState.NewClass('FailingClass');
+    Blueprint.OnConstruction:=RaiseInConstruction;
+    Blueprint.OnRelease:=ProxyLifetimeRelease;
+    Blueprint.Register;
+    AssertTrue(
+      LuaState.ExecuteText('local ok, msg = pcall(FailingClass.new, FailingClass); assert(not ok and msg == "Delphi constructor probe")'),
+      'Lua pcall should catch a Delphi construction exception.'
+    );
+  finally
+    LuaState.Free;
+  end;
+  AssertEqual(0, FProxyReleaseCount, 'A failed construction must leave no proxy to release.');
+end;
+
+procedure TLuaRegressionSuite.TestCallbackFinalizerLifetime;
+var
+  LuaState: TLua;
+  Context: TCallbackCloseContext;
+begin
+  LuaState:=nil;
+  Context.OtherState:=nil;
+  Context.Status:=LUA_ERRRUN;
+  Context.RegisteredSum:=0;
+  try
+    LuaState:=TLua.Create;
+    Context.OtherState:=TLua.Create;
+    LuaState.NewClass('ShutdownClass').Register;
+    LuaState.RegisterMethod('shutdown_sum', SumFunction);
+    Context.OtherState.NewClass('OtherClass').Register;
+
+    lua_pushlightuserdata(LuaState.State, @Context);
+    lua_pushcclosure(LuaState.State, CloseOtherStateDuringFinalizer, 1);
+    lua_setglobal(LuaState.State, 'close_other_state');
+
+    AssertTrue(
+      LuaState.ExecuteDirect(
+        'deferred_gc = debug.getregistry().ShutdownClass.__gc; ' +
+        'assert(type(deferred_gc) == "function"); ' +
+        'finalized = setmetatable({}, {__gc = close_other_state})'
+      ),
+      'Failed to register the Lua shutdown finalizer.'
+    );
+
+    FreeAndNil(LuaState);
+    AssertEqual(LUA_OK, Context.Status, 'A callback must remain callable while its Lua state is closing.');
+    AssertEqual(3.75, Context.RegisteredSum, 'A registered callback must run during Lua shutdown.');
+  finally
+    LuaState.Free;
+    Context.OtherState.Free;
   end;
 end;
 
@@ -323,6 +608,9 @@ begin
     Lib.AddConstant('MODE', 'prod');
     Lib.AddConstant('RETRIES', 2);
     Lib.AddFunction('join', LibraryJoin);
+    Lib.AddFunction('free', FreeRunningLibrary);
+    Lib.Register;
+    AssertTrue(LuaState.ExecuteDirect('cached_join = cfg.join'), 'Lua should be able to cache the original callback.');
     Lib.AddFunction('join', LibraryJoinReplacement);
     Lib.Register;
 
@@ -338,6 +626,18 @@ begin
     AssertEqual('prod', VarToStr(LuaState.Globals['library_mode']), 'Unexpected library constant value.');
     AssertEqual(2, VarAsType(LuaState.Globals['library_retries'], varInt64), 'Unexpected numeric library constant.');
     AssertEqual('LEFT|RIGHT', VarToStr(LuaState.Globals['library_join']), 'Unexpected library function result.');
+
+    AssertTrue(
+      LuaState.ExecuteDirect('assert(cached_join("left", "right") == "left:right")'),
+      'An existing Lua function reference should still call its original callback.'
+    );
+
+    FLibraryToFree:=Lib;
+    AssertTrue(LuaState.ExecuteDirect('assert(cfg.free() == 17)'), 'Retiring a running callback should let it finish.');
+    AssertTrue(
+      LuaState.ExecuteDirect('assert(cached_join() == nil and cfg.join() == nil and cfg.MODE == nil)'),
+      'Callbacks from a destroyed library should return no values.'
+    );
   finally
     LuaState.Free;
   end;
@@ -419,6 +719,125 @@ begin
     AssertTrue(Pos('execute-fail', Handler.LastLuaMessage) > 0, 'Error handler should receive the Lua execution message.');
   finally
     LuaState.UnregisterErrorHandler(Handler);
+    LuaState.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestThreadOwnership;
+var
+  LuaState: TLua;
+  Coroutine: TLuaThread;
+  CoroutineStack: TLuaStack;
+  Worker: TForeignLuaWorker;
+begin
+  LuaState:=TLua.Create;
+  Coroutine:=nil;
+  try
+    Coroutine:=LuaState.NewThread;
+    CoroutineStack:=Coroutine.Stack;
+    Worker:=TForeignLuaWorker.Create(True);
+    try
+      Worker.LuaState:=LuaState;
+      Worker.LuaStack:=LuaState.Stack;
+      Worker.Coroutine:=Coroutine;
+      Worker.Start;
+      Worker.WaitFor;
+      LuaState:=Worker.LuaState;
+      if Assigned(Worker.FatalException) then
+        raise ETestFailure.Create(Exception(Worker.FatalException).Message);
+
+      AssertEqual(4, Worker.RejectedCalls, 'Calls into a state from another OS thread must be rejected.');
+    finally
+      Worker.Free;
+    end;
+
+    AssertTrue(Coroutine.Execute('return 42'), 'The coroutine should still work on its owner thread.');
+
+    lua_pushlightuserdata(LuaState.State, LuaState);
+    lua_pushcclosure(LuaState.State, RejectClosingActiveState, 1);
+    lua_setglobal(LuaState.State, 'reject_close');
+    AssertTrue(LuaState.ExecuteDirect('assert(reject_close())'), 'An executing Lua state should reject reentrant shutdown.');
+
+    FreeAndNil(LuaState);
+    try
+      Coroutine.Execute('return 42');
+      AssertTrue(False, 'A coroutine must be unusable after closing its owner.');
+    except
+      on ELuaThreadError do ;
+    end;
+
+    try
+      CoroutineStack.Top;
+      AssertTrue(False, 'A cached coroutine stack must be unusable after closing its owner.');
+    except
+      on ELuaThreadError do ;
+    end;
+  finally
+    Coroutine.Free;
+    LuaState.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestIndependentReferences;
+const
+  WorkerCount = 8;
+var
+  Workers: Array[1..WorkerCount] of TReferenceWorker;
+  Worker: TReferenceWorker;
+  StartGate: TEvent;
+  I: Integer;
+begin
+  FillChar(Workers, SizeOf(Workers), 0);
+  StartGate:=TEvent.Create(nil, True, False, '');
+  try
+    for I:=Low(Workers) to High(Workers) do
+    begin
+      Workers[I]:=TReferenceWorker.Create(True);
+      Workers[I].StartGate:=StartGate;
+      Workers[I].Start;
+    end;
+    StartGate.SetEvent;
+
+    for Worker in Workers do
+      Worker.WaitFor;
+
+    for Worker in Workers do
+    begin
+      if Assigned(Worker.FatalException) then
+        raise ETestFailure.Create(Exception(Worker.FatalException).Message);
+    end;
+  finally
+    StartGate.SetEvent;
+    for Worker in Workers do
+      Worker.Free;
+    StartGate.Free;
+  end;
+end;
+
+procedure TLuaRegressionSuite.TestErrorHandlerUnregister;
+var
+  LuaState: TLua;
+  First, Second: TErrorHandler;
+  KeepFirst, KeepSecond: ILuaErrorHandler;
+begin
+  LuaState:=TLua.Create;
+  try
+    First:=TErrorHandler.Create;
+    KeepFirst:=First;
+    First.UnregisterOnError:=LuaState;
+    Second:=TErrorHandler.Create;
+    KeepSecond:=Second;
+    LuaState.RegisterErrorHandler(KeepFirst);
+    LuaState.RegisterErrorHandler(KeepSecond);
+
+    AssertTrue(NOT LuaState.ExecuteDirect('error("first")'), 'Lua should report the first script error.');
+    AssertEqual(1, First.ExecutionCount, 'The first handler should have removed itself.');
+    AssertEqual(1, Second.ExecutionCount, 'The second handler should still receive the first error.');
+
+    AssertTrue(NOT LuaState.ExecuteDirect('error("second")'), 'Lua should report the second script error.');
+    AssertEqual(1, First.ExecutionCount, 'An unregistered handler should receive no further errors.');
+    AssertEqual(2, Second.ExecutionCount, 'The second handler should receive both errors.');
+  finally
     LuaState.Free;
   end;
 end;
@@ -807,12 +1226,18 @@ procedure TLuaRegressionSuite.Run;
 begin
   RunTest('Globals and ExecuteDirect', TestGlobalsAndExecuteDirect);
   RunTest('RegisterMethod', TestRegisteredFunction);
+  RunTest('Nil results', TestNilResults);
+  RunTest('Delphi callback exceptions', TestDelphiCallbackException);
+  RunTest('Callback finalizer lifetime', TestCallbackFinalizerLifetime);
   RunTest('IntroduceFunction', TestIntroduceFunction);
   RunTest('Tables', TestTables);
   RunTest('Libraries', TestLibraries);
   RunTest('Threads', TestThreads);
+  RunTest('Thread ownership and coroutine shutdown', TestThreadOwnership);
+  RunTest('Independent reference tracking', TestIndependentReferences);
   RunTest('Multibyte script text', TestMultibyteScriptText);
   RunTest('Error handling', TestErrorHandling);
+  RunTest('Error handler unregisters itself', TestErrorHandlerUnregister);
   RunTest('LoadSource', TestLoadSource);
   RunTest('Inheritance', TestInheritance);
   RunTest('Callback arg-table invoke', TestCallbackArgTableInvoke);

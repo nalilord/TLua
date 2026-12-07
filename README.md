@@ -156,6 +156,12 @@ begin
 end;
 ```
 
+## Threading
+
+Create, use, and free each `TLua` instance on one OS thread. Its `TLuaThread` coroutines, stacks, and Delphi wrapper objects share that ownership. Create independent `TLua` instances on separate workers for parallel execution. Queue work to the owning thread when several threads need the same state, and apply the same ownership rule to pointers and objects returned by the API.
+
+Closing a state invalidates its coroutine wrappers and cached coroutine stacks. You can free a detached `TLuaThread` wrapper after its owner closes. Registered Delphi callbacks run synchronously on the Lua owner's thread. Keep their Delphi targets alive through state shutdown, and synchronize application objects that several worker callbacks share. A volatile view of an externally owned raw state supports raw Lua operations. Managed callback registration requires a state owned by `TLua`.
+
 ## API Notes
 
 Important public types:
@@ -185,6 +191,7 @@ Error reporting note:
 - `TLuaThread` exposes `LastErrorCode`, `LastErrorName`, `LastErrorCategory`, and `LastErrorLuaMessage`.
 - `TLuaThread.LastErrorMessage` remains available as a compatibility alias for the Lua error text.
 - These are updated for `Execute`, `ExecuteDirect`, thread execution, and other callback-driven failures handled by the framework.
+- Exceptions from managed Delphi callbacks become Lua runtime errors. Lua scripts can catch them with `pcall`, and uncaught errors reach `LastErrorLuaMessage`.
 
 Static-link note:
 

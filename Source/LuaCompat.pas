@@ -275,12 +275,20 @@ end;
 
 class procedure TLuaPlatform.AtomicIncrement(var AValue: Integer);
 begin
-  Inc(AValue);
+  {$IFDEF FPC}
+  System.InterlockedIncrement(AValue);
+  {$ELSE}
+  System.AtomicIncrement(AValue);
+  {$ENDIF}
 end;
 
 class procedure TLuaPlatform.AtomicDecrement(var AValue: Integer);
 begin
-  Dec(AValue);
+  {$IFDEF FPC}
+  System.InterlockedDecrement(AValue);
+  {$ELSE}
+  System.AtomicDecrement(AValue);
+  {$ENDIF}
 end;
 
 class function TLuaPlatform.CreateGuidHex: string;

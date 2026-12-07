@@ -33,6 +33,29 @@
 
 #include MINILUA_HEADER
 
+#if defined(_WIN64) && defined(__MINGW32__)
+/* Newer MinGW headers alias sprintf and fprintf directly to these names.
+ * Collect the arguments in C and use the va_list bridges supplied by Delphi.
+ */
+int __mingw_sprintf(char *buffer, const char *format, ...) {
+  va_list args;
+  int result;
+  va_start(args, format);
+  result = __mingw_vsprintf(buffer, format, args);
+  va_end(args);
+  return result;
+}
+
+int __mingw_fprintf(FILE *stream, const char *format, ...) {
+  va_list args;
+  int result;
+  va_start(args, format);
+  result = __mingw_vfprintf(stream, format, args);
+  va_end(args);
+  return result;
+}
+#endif
+
 /* Avoid a Delphi linker collision on the intrinsic name "Abs". */
 int abs(int x) {
   return x < 0 ? -x : x;

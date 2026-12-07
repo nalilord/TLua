@@ -42,7 +42,8 @@ unit Lua;
 interface
 
 uses
-  SysUtils, Variants, Classes, IniFiles, System.Generics.Collections, System.Contnrs, Types,
+  SysUtils, Variants, Classes, IniFiles, Types,
+  {$IFDEF FPC}Generics.Collections, Contnrs,{$ELSE}System.Generics.Collections, System.Contnrs,{$ENDIF}
   LuaAPI, LuaCompat;
 
 const
@@ -81,6 +82,7 @@ type
     property LuaMessage: String read FLuaMessage;
   end;
 
+  ELuaThreadError = class(Exception);
   ELuaLoadException = class(ELuaException);
   ELuaExecuteException = class(ELuaException);
 
@@ -134,6 +136,7 @@ type
     procedure PopFromStack;
     procedure FromStack(AIndex: Integer);
   public
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure Assign(Source: TPersistent); override;
     procedure SetGlobal(AName: String);
@@ -423,10 +426,10 @@ type
     FAllowConstruct: Boolean;
     FInstances: TObjectList<TLuaClass>;
     FInheritances: TObjectList<TLuaClassBlueprint>;
-    FLuaIndexHandler: TLuaCallbackHandle;
-    FLuaGCHandler: TLuaCallbackHandle;
-    FLuaCallHandler: TLuaCallbackHandle;
-    FLuaNewHandler: TLuaCallbackHandle;
+    FLuaIndexHandler: Int64;
+    FLuaGCHandler: Int64;
+    FLuaCallHandler: Int64;
+    FLuaNewHandler: Int64;
     FOnDefaultPropertyGet: TLuaClassDefaultPropertyEvent;
     FOnDefaultPropertySet: TLuaClassDefaultPropertyEvent;
     FOnConstruction: TLuaClassConstructionEvent;
@@ -510,9 +513,9 @@ type
     FMethods: THashedStringList;
     FProperties: THashedStringList;
     FIndexProperties: THashedStringList;
-    FCleanupList: TObjectList;
-    FLuaReleaseHandler: TLuaCallbackHandle;
-    FLuaInheritedHandler: TLuaCallbackHandle;
+    FCallbackIds: TList<Int64>;
+    FLuaReleaseHandler: Int64;
+    FLuaInheritedHandler: Int64;
     FIsReleased: Boolean;
     FIsDetached: Boolean;
     function GetMethods(Name: String): TLuaClassMethod;
@@ -588,7 +591,7 @@ type
   strict private type
     LibFunction = packed record
       N: String;
-      C: TLuaCallbackHandle;
+      C: Int64;
     end;
     LibConstant = packed record
       N: String;
@@ -597,8 +600,9 @@ type
   private
     FLua: TLua;
     FName: String;
-    FLuaIndexHandler: TLuaCallbackHandle;
+    FLuaIndexHandler: Int64;
     FFunctions: TList<LibFunction>;
+    FCallbackIds: TList<Int64>;
     FConstants: Array of TList<LibConstant>;
   protected
     constructor Create(ALua: TLua; ALibName: String);
@@ -608,6 +612,7 @@ type
     function Find(const AName: String; var AItem: LibConstant): Integer;
     function FindFunction(const AName: String): Integer;
   public
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure AddFunction(AName: String; ACallback: TLuaMethodEvent);
     procedure AddConstant(AName: String; AValue: Variant);
@@ -618,6 +623,7 @@ type
   private
     FStatus: TLuaStateStatus;
     FState: TLuaState;
+    FOwnerThread: TThreadID;
     FMemoryUsage: NativeInt;
     FLastErrorCode: Integer;
     FLastErrorName: String;
@@ -628,11 +634,19 @@ type
     FVolatile: Boolean;
     FStack: TLuaStack;
     FCleanupList: TObjectList;
+    FCallbacks: TObjectDictionary<Int64, TObject>;
+    FLastCallbackId: Int64;
+    FActiveCalls: Integer;
+    FTrackedRefs: TDictionary<Integer, Boolean>;
+    FThreads: TList<TLuaThread>;
     FErrorHandlers: TInterfaceList;
     FClassBlueprints: TObjectList<TLuaClassBlueprint>;
     FClassBlueprintLookup: THashedStringList;
     FClassInheritor: TLuaClassInheritor;
     FFunctions: THashedStringList;
+    procedure CheckOwnerThread;
+    function GetState: TLuaState; inline;
+    function GetStack: TLuaStack; inline;
     function GetScriptText: String;
     procedure SetScriptSource(const Value: TStrings);
     procedure SetScriptText(const Value: String);
@@ -654,6 +668,7 @@ type
     class function Acquire(AState: TLuaState): TLua;
     class function Volatile(AState: TLuaState): TLua;
     constructor Create; overload;
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure RegisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
     procedure UnregisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
@@ -674,7 +689,7 @@ type
     function Execute: Boolean;
     function ExecuteDirect(ASource: String): Boolean;
     function ExecuteText(ASource: String): Boolean;
-    property State: TLuaState                           read FState;
+    property State: TLuaState                           read GetState;
     property IsVolatile: Boolean                        read FVolatile;
     property Functions[Name: String]: TLuaFunction      read GetFunctions;
     property Classes[Name: String]: TLuaClassBlueprint  read GetClasses;
@@ -686,7 +701,7 @@ type
     property LastErrorLuaMessage: String                read FLastErrorLuaMessage;
   published
     property MemoryUsage: NativeInt read FMemoryUsage;
-    property Stack: TLuaStack       read FStack;
+    property Stack: TLuaStack       read GetStack;
     property ScriptName: String     read FScriptName   write FScriptName;
     property ScriptSource: TStrings read FScriptSource write SetScriptSource;
     property ScriptText: String     read GetScriptText write SetScriptText;
@@ -696,17 +711,18 @@ type
   private
     FLua: TLua;
     FThread: TLuaState;
-    FOwned: Boolean;
     FRefId: Integer;
     FLastErrorCode: Integer;
     FLastErrorName: String;
     FLastErrorCategory: String;
     FLastErrorLuaMessage: String;
     FStack: TLuaStack;
+    procedure Detach(AUnref: Boolean);
   protected
     constructor Create(ALua: TLua); overload;
     constructor Create(ALua: TLua; AStackIdx: Integer); overload;
   public
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     function Execute(AString: String): Boolean;
     property Stack: TLuaStack read FStack;
@@ -723,8 +739,11 @@ type
       'LUA_TSTRING', 'LUA_TTABLE', 'LUA_TFUNCTION', 'LUA_TUSERDATA', 'LUA_TTHREAD');
   private
     FState: TLuaState;
+    FOwnerThread: TThreadID;
+    FOwner: TLua;
+    function CheckedState: TLuaState;
   protected
-    constructor Create(AState: TLuaState);
+    constructor Create(AState: TLuaState; AOwner: TLua = nil);
   public
     procedure DumpToStdOut;
     procedure DumpToDebugOut;
@@ -739,7 +758,7 @@ type
     procedure SetFuncs(AFuncs: TLuaReg; ANumUpvalues: Integer); inline;
     procedure SetField(ATableIndex: Integer; AName: String); inline;
     procedure CopyTable(ASource, ADest, AMeta: Integer); inline;
-    function PCall(AArgsCount, AResultCount, AErrorFuncIdx: Integer): Integer; inline;
+    function PCall(AArgsCount, AResultCount, AErrorFuncIdx: Integer): Integer;
     function GetMetaTable(AName: String): Integer; inline;
     function GetGlobal(AName: String): Integer; inline;
     function Ref(ATable: Integer): Integer; inline;
@@ -831,37 +850,17 @@ type
 implementation
 
 uses
-  Math;
+  Math
+  {$IFNDEF FPC}
+    {$IFDEF MSWINDOWS}, Winapi.Windows{$ELSE}, Posix.Pthread{$ENDIF}
+  {$ENDIF};
 
 { Helper }
 
+const
+  CallbackFailureMessage = 'Delphi callback failed.';
+
 type
-  TLuaInternalCore = class(TPersistent)
-  strict private type
-    LuaRefId = packed record
-      R: Integer;
-      L: TLua;
-    end;
-  strict private
-    class var InternalCore: TLuaInternalCore;
-  strict private
-    FLuaRefIds: TList<LuaRefId>;
-  strict protected
-    constructor Create; virtual;
-  protected
-    procedure Initialize;
-  public
-    class function GetInstance: TLuaInternalCore;
-    destructor Destroy; override;
-    procedure RegisterThread(AThread: TLuaThread);
-    procedure UnregisterThread(AThread: TLuaThread);
-    function AddRef(ARefId: Integer; ALua: TLua): Boolean;
-    function HasRef(ARefId: Integer; ALua: TLua): Boolean;
-    function RemoveRef(ARefId: Integer; ALua: TLua): Boolean;
-  end;
-
-  TLuaClassMethodCallback = function(L: TLuaState): Integer of object; cdecl;
-
   TLuaCallbackWrapperEvent = (lceNone, lceFunction, lceProcedure, lceMethod, lceClassConstruction,
     lceClassGarbageCollection, lceClassBaseMethod, lceClassMethod, lceClassProperty, lceClassIndexProperty);
 
@@ -880,36 +879,31 @@ type
         lceClassProperty: (ClassDefaultPropertyGet, ClassDefaultPropertySet: TLuaClassDefaultPropertyEvent);
         lceClassIndexProperty: (ClassIndexProperty: TLuaClassIndexProperty);
     end;
-  strict private // Global class var
-    class var CallbackWrappers: TList<TLuaCallbackWrapper>;
-    class var CallbackWrappersRelease: TList<TLuaCallbackWrapper>;
-  strict private // Prevent showing class fields
-    FThunk: TLuaCallbackThunk;
-    FCallbackMethod: TLuaClassMethodCallback;
+  strict private
+    FId: Int64;
     FWrapperEvents: WrapperEvents;
-  private // Hide, this is class internal stuff, do NOT touch
-    class procedure AddWrapper(AWrapper: TLuaCallbackWrapper);
+    FRunning: Integer;
+    FRetired: Boolean;
+  private
     class function CallbackClosure(L: TLuaState): Integer; static; cdecl;
-    constructor Create;
-    function GetCallback: TLuaCallbackHandle;
-    function CallbackFunc(L: TLuaState): Integer; cdecl;
-    class procedure Initialize;
-    class procedure Finalize;
+    class function DispatchCallback(L: TLuaState): Integer; static;
+    class function DispatchSafely(L: TLuaState): Integer; static;
+    constructor Create(ALua: TLua);
+    function CallbackFunc(L: TLuaState; AOwner: TLua): Integer;
   public
-    class function New(AFunc: TLuaFunctionEvent): TLuaCallbackWrapper; overload;
-    class function New(AProc: TLuaProcedure): TLuaCallbackWrapper; overload;
-    class function New(AMethod: TLuaMethodEvent): TLuaCallbackWrapper; overload;
-    class function New(AClassConstruct: TLuaClassConstructionEvent): TLuaCallbackWrapper; overload;
-    class function New(AClassGarbageCollection: TLuaClassGarbageCollectionEvent): TLuaCallbackWrapper; overload;
-    class function New(AClassBaseMethod: TLuaClassBaseMethodEvent): TLuaCallbackWrapper; overload;
-    class function New(AClassMethod: TLuaClassMethod): TLuaCallbackWrapper; overload;
-    class function New(AClassDefaultPropertyGet, AClassDefaultPropertySet: TLuaClassDefaultPropertyEvent): TLuaCallbackWrapper; overload;
-    class function New(AClassIndexProperty: TLuaClassIndexProperty): TLuaCallbackWrapper; overload;
-    class procedure Release(ACallback: TLuaCallbackHandle);
-    class procedure PrepareRelease(ACallback: TLuaCallbackHandle);
-    class procedure CleanupRelease;
+    class function New(ALua: TLua; AFunc: TLuaFunctionEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AProc: TLuaProcedure): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AMethod: TLuaMethodEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassConstruct: TLuaClassConstructionEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassGarbageCollection: TLuaClassGarbageCollectionEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassBaseMethod: TLuaClassBaseMethodEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassMethod: TLuaClassMethod): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassDefaultPropertyGet, AClassDefaultPropertySet: TLuaClassDefaultPropertyEvent): TLuaCallbackWrapper; overload;
+    class function New(ALua: TLua; AClassIndexProperty: TLuaClassIndexProperty): TLuaCallbackWrapper; overload;
+    class procedure Push(AStack: TLuaStack; AId: Int64); static;
+    class procedure Retire(ALua: TLua; AId: Int64); static;
     destructor Destroy; override;
-    property Callback: TLuaCallbackHandle read GetCallback;
+    property Id: Int64 read FId;
   end;
 
 function LuaDefaultAllocator(ud, ptr: Pointer; osize, nsize: size_t): Pointer; cdecl;
@@ -926,10 +920,17 @@ begin
     Dec(Lua.FMemoryUsage, osize);
   end else
   begin
-    Result:=ReallocMemory(ptr, nsize);
+    try
+      Result:=ReallocMemory(ptr, nsize);
+    except
+      on EOutOfMemory do Exit(nil);
+    end;
 
-    Dec(Lua.FMemoryUsage, osize);
-    Inc(Lua.FMemoryUsage, nsize);
+    if Assigned(Result) then
+    begin
+      Dec(Lua.FMemoryUsage, osize);
+      Inc(Lua.FMemoryUsage, nsize);
+    end;
   end;
 end;
 
@@ -1021,169 +1022,186 @@ begin
   Result:=DecodedIndex;
 end;
 
-{ TLuaInternalCore }
-
-procedure TLuaInternalCore.Initialize;
+function CurrentLuaThreadId: TThreadID; inline;
 begin
-  // Initialize classes
-  TLuaCallbackWrapper.Initialize;
-
-  // Create fields
-  FLuaRefIds:=TList<LuaRefId>.Create;
+  {$IFDEF FPC}
+  Result:=System.GetCurrentThreadID;
+  {$ELSE}
+  Result:=GetCurrentThreadID;
+  {$ENDIF}
 end;
 
-procedure TLuaInternalCore.RegisterThread(AThread: TLuaThread);
+procedure CheckLuaThread(AOwner: TThreadID); inline;
 begin
-
+  if (AOwner <> 0) AND (AOwner <> CurrentLuaThreadId) then
+    raise ELuaThreadError.Create('Access the Lua state on its owning OS thread.');
 end;
 
-procedure TLuaInternalCore.UnregisterThread(AThread: TLuaThread);
+function FindOwnedLua(AState: TLuaState): TLua;
 begin
-
+  lua_pushliteral(AState, '__TLua');
+  lua_rawget(AState, LUA_REGISTRYINDEX);
+  Result:=nil;
+  if lua_islightuserdata(AState, -1) then
+    Result:=Pointer(lua_topointer(AState, -1));
+  lua_pop(AState, 1);
 end;
 
-function TLuaInternalCore.RemoveRef(ARefId: Integer; ALua: TLua): Boolean;
-var
-  I: Integer;
+function ProtectedLuaCall(AOwner: TLua; AState: TLuaState; AArgs, AResults, AErrorFunc: Integer): Integer;
 begin
-  Result:=False;
+  if NOT Assigned(AOwner) then
+    Exit(lua_pcall(AState, AArgs, AResults, AErrorFunc));
 
-  for I:=0 to FLuaRefIds.Count - 1 do
-  begin
-    if (FLuaRefIds[I].R = ARefId) AND (FLuaRefIds[I].L = ALua) then
-    begin
-      Result:=True;
-      FLuaRefIds.Delete(I);
-      Break;
-    end;
-  end;
-end;
-
-function TLuaInternalCore.AddRef(ARefId: Integer; ALua: TLua): Boolean;
-var
-  Item: LuaRefId;
-begin
-  Result:=False;
-
-  if NOT HasRef(ARefId, ALua) then
-  begin
-    Item.R:=ARefId;
-    Item.L:=ALua;
-
-    Result:=FLuaRefIds.Add(Item) >= 0;
-  end;
-end;
-
-function TLuaInternalCore.HasRef(ARefId: Integer; ALua: TLua): Boolean;
-var
-  I: Integer;
-begin
-  Result:=False;
-
-  for I:=0 to FLuaRefIds.Count - 1 do
-  begin
-    if (FLuaRefIds[I].R = ARefId) AND (FLuaRefIds[I].L = ALua) then
-    begin
-      Result:=True;
-      Break;
-    end;
-  end;
-end;
-
-destructor TLuaInternalCore.Destroy;
-begin
-  // Finalize classes
-  TLuaCallbackWrapper.Finalize;
-
-  // Free up fields
-  FreeAndNil(FLuaRefIds);
-
-  inherited;
-end;
-
-constructor TLuaInternalCore.Create;
-begin
-  inherited Create;
-end;
-
-class function TLuaInternalCore.GetInstance: TLuaInternalCore;
-begin
+  Inc(AOwner.FActiveCalls);
   try
-    if NOT Assigned(InternalCore) then
-    begin
-      InternalCore:=TLuaInternalCore.Create;
-      InternalCore.Initialize;
-    end;
+    Result:=lua_pcall(AState, AArgs, AResults, AErrorFunc);
   finally
-    Result:=InternalCore;
+    Dec(AOwner.FActiveCalls);
   end;
 end;
 
 { TLuaCallbackWrapper }
 
-constructor TLuaCallbackWrapper.Create;
+constructor TLuaCallbackWrapper.Create(ALua: TLua);
+var
+  Owner: TLua;
 begin
   inherited Create;
 
-  FCallbackMethod:=CallbackFunc;
-  FThunk:=TLuaCallbackThunk.Create(Self, TMethod(FCallbackMethod), 1);
+  Owner:=ALua.GetRefOwner;
+  if NOT Assigned(Owner.FCallbacks) then
+    raise ELuaException.Create('Managed callbacks require a TLua-owned state.');
 
-  TLuaCallbackWrapper.CallbackWrappers.Add(Self);
+  Inc(Owner.FLastCallbackId);
+  FId:=Owner.FLastCallbackId;
+  Owner.FCallbacks.Add(FId, Self);
 end;
 
 destructor TLuaCallbackWrapper.Destroy;
 begin
-  if Assigned(TLuaCallbackWrapper.CallbackWrappers) then
-  begin
-    TLuaCallbackWrapper.CallbackWrappers.Remove(Self);
-  end;
-
-  if Assigned(TLuaCallbackWrapper.CallbackWrappersRelease) then
-  begin
-    TLuaCallbackWrapper.CallbackWrappersRelease.Remove(Self);
-  end;
-
-  if FWrapperEvents.Event = lceProcedure then
+  if (FWrapperEvents.Event = lceProcedure) AND Assigned(FWrapperEvents.Proc) then
   begin
     System.Finalize(FWrapperEvents.Proc^);
     FreeMemory(FWrapperEvents.Proc);
   end;
-  FreeAndNil(FThunk);
-
   inherited;
 end;
 
-class function TLuaCallbackWrapper.CallbackClosure(L: TLuaState): Integer;
+type
+  PLuaCallbackError = ^TLuaCallbackError;
+  TLuaCallbackError = record
+    Text: PAnsiChar;
+    Size: NativeUInt;
+  end;
+
+function PushCallbackErrorString(L: TLuaState): Integer; cdecl;
 var
+  Message: PLuaCallbackError;
+begin
+  Message:=lua_touserdata(L, 1);
+  lua_pushlstring(L, Message^.Text, Message^.Size);
+  Result:=1;
+end;
+
+procedure PushCallbackErrorFallback(L: TLuaState);
+begin
+  if lua_checkstack(L, 1) then
+    lua_pushvalue(L, lua_upvalueindex(2))
+  else
+    lua_copy(L, lua_upvalueindex(2), -1);
+end;
+
+procedure PushCallbackError(L: TLuaState; const Text: AnsiString);
+var
+  Message: TLuaCallbackError;
+begin
+  if (Text = '') OR NOT lua_checkstack(L, 2) then
+  begin
+    PushCallbackErrorFallback(L);
+    Exit;
+  end;
+
+  // Copy the text under Lua protection so an allocation failure can also
+  // return an error object while the Delphi string is still in scope.
+  Message.Text:=PAnsiChar(Text);
+  Message.Size:=Length(Text);
+  lua_pushcfunction(L, PushCallbackErrorString);
+  lua_pushlightuserdata(L, @Message);
+  lua_pcall(L, 1, 1, 0);
+end;
+
+class function TLuaCallbackWrapper.CallbackClosure(L: TLuaState): Integer;
+begin
+  Result:=DispatchSafely(L);
+  // Lua unwinds from this C ABI frame after Delphi has finished cleanup.
+  if Result < 0 then
+    Result:=lua_error(L);
+end;
+
+class function TLuaCallbackWrapper.DispatchSafely(L: TLuaState): Integer;
+begin
+  try
+    try
+      Exit(DispatchCallback(L));
+    except
+      on E: Exception do PushCallbackError(L, AnsiString(E.Message));
+      else PushCallbackErrorFallback(L);
+    end;
+  except
+    PushCallbackErrorFallback(L);
+  end;
+  Result:=-1;
+end;
+
+class function TLuaCallbackWrapper.DispatchCallback(L: TLuaState): Integer;
+var
+  Owner: TLua;
+  Id: Int64;
+  Entry: TObject;
   Wrapper: TLuaCallbackWrapper;
 begin
-  Wrapper:=TLuaCallbackWrapper(lua_touserdata(L, lua_upvalueindex(1)));
-  if Assigned(Wrapper) then
-    Result:=Wrapper.CallbackFunc(L)
-  else
-    Result:=0;
+  Result:=0;
+  Owner:=FindOwnedLua(L);
+  if NOT Assigned(Owner) then
+    Exit;
+
+  Owner.CheckOwnerThread;
+  Id:=lua_tointeger(L, lua_upvalueindex(1));
+  if NOT Owner.FCallbacks.TryGetValue(Id, Entry) then
+    Exit;
+
+  Wrapper:=TLuaCallbackWrapper(Entry);
+  if Wrapper.FRetired then
+    Exit;
+
+  Inc(Owner.FActiveCalls);
+  Inc(Wrapper.FRunning);
+  try
+    Result:=Wrapper.CallbackFunc(L, Owner);
+  finally
+    Dec(Wrapper.FRunning);
+    try
+      if Wrapper.FRetired AND (Wrapper.FRunning = 0) then
+        Owner.FCallbacks.Remove(Id);
+    finally
+      Dec(Owner.FActiveCalls);
+    end;
+  end;
 end;
 
-function TLuaCallbackWrapper.GetCallback: TLuaCallbackHandle;
+class procedure TLuaCallbackWrapper.Push(AStack: TLuaStack; AId: Int64);
+var
+  LuaState: TLuaState;
 begin
-  Result:=FThunk.Handle;
+  LuaState:=AStack.CheckedState;
+  lua_pushinteger(LuaState, AId);
+  lua_pushliteral(LuaState, CallbackFailureMessage);
+  lua_pushcclosure(LuaState, CallbackClosure, 2);
 end;
 
-class procedure TLuaCallbackWrapper.Initialize;
+class function TLuaCallbackWrapper.New(ALua: TLua; AFunc: TLuaFunctionEvent): TLuaCallbackWrapper;
 begin
-  TLuaCallbackWrapper.CallbackWrappers:=TList<TLuaCallbackWrapper>.Create;
-  TLuaCallbackWrapper.CallbackWrappersRelease:=TList<TLuaCallbackWrapper>.Create;
-end;
-
-class procedure TLuaCallbackWrapper.Finalize;
-begin
-  FreeAndNil(TLuaCallbackWrapper.CallbackWrappersRelease);
-  FreeAndNil(TLuaCallbackWrapper.CallbackWrappers);
-end;
-
-class function TLuaCallbackWrapper.New(AFunc: TLuaFunctionEvent): TLuaCallbackWrapper;
-begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceFunction;
@@ -1191,21 +1209,21 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AProc: TLuaProcedure): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AProc: TLuaProcedure): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
-    FWrapperEvents.Event:=lceProcedure;
     FWrapperEvents.Proc:=GetMemory(SizeOf(TLuaProcedure));
     System.Initialize(FWrapperEvents.Proc^);
+    FWrapperEvents.Event:=lceProcedure;
     FWrapperEvents.Proc^:=AProc;
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AMethod: TLuaMethodEvent): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AMethod: TLuaMethodEvent): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceMethod;
@@ -1213,9 +1231,9 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AClassConstruct: TLuaClassConstructionEvent): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassConstruct: TLuaClassConstructionEvent): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassConstruction;
@@ -1223,9 +1241,9 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AClassGarbageCollection: TLuaClassGarbageCollectionEvent): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassGarbageCollection: TLuaClassGarbageCollectionEvent): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassGarbageCollection;
@@ -1233,9 +1251,9 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AClassMethod: TLuaClassMethod): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassMethod: TLuaClassMethod): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassMethod;
@@ -1243,9 +1261,9 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AClassBaseMethod: TLuaClassBaseMethodEvent): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassBaseMethod: TLuaClassBaseMethodEvent): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassBaseMethod;
@@ -1253,9 +1271,9 @@ begin
   end;
 end;
 
-class function TLuaCallbackWrapper.New(AClassIndexProperty: TLuaClassIndexProperty): TLuaCallbackWrapper;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassIndexProperty: TLuaClassIndexProperty): TLuaCallbackWrapper;
 begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassIndexProperty;
@@ -1263,25 +1281,9 @@ begin
   end;
 end;
 
-class procedure TLuaCallbackWrapper.PrepareRelease(ACallback: TLuaCallbackHandle);
-var
-  I: Integer;
+class function TLuaCallbackWrapper.New(ALua: TLua; AClassDefaultPropertyGet, AClassDefaultPropertySet: TLuaClassDefaultPropertyEvent): TLuaCallbackWrapper;
 begin
-  for I:=0 to CallbackWrappers.Count - 1 do
-  begin
-    if CallbackWrappers[I].Callback = ACallback then
-    begin
-      CallbackWrappersRelease.Add(CallbackWrappers[I]);
-      CallbackWrappers.Delete(I);
-
-      Break;
-    end;
-  end;
-end;
-
-class function TLuaCallbackWrapper.New(AClassDefaultPropertyGet, AClassDefaultPropertySet: TLuaClassDefaultPropertyEvent): TLuaCallbackWrapper;
-begin
-  Result:=TLuaCallbackWrapper.Create;
+  Result:=TLuaCallbackWrapper.Create(ALua);
   with Result do
   begin
     FWrapperEvents.Event:=lceClassProperty;
@@ -1290,29 +1292,26 @@ begin
   end;
 end;
 
-class procedure TLuaCallbackWrapper.AddWrapper(AWrapper: TLuaCallbackWrapper);
-begin
-  if Assigned(TLuaCallbackWrapper.CallbackWrappers) then
-  begin
-    TLuaCallbackWrapper.CallbackWrappers.Add(AWrapper);
-  end;
-end;
-
-class procedure TLuaCallbackWrapper.Release(ACallback: TLuaCallbackHandle);
+class procedure TLuaCallbackWrapper.Retire(ALua: TLua; AId: Int64);
 var
-  I: Integer;
+  Owner: TLua;
+  Entry: TObject;
+  Wrapper: TLuaCallbackWrapper;
 begin
-  for I:=0 to CallbackWrappers.Count - 1 do
-  begin
-    if CallbackWrappers[I].Callback = ACallback then
-    begin
-      CallbackWrappers[I].Free;
-      Break;
-    end;
-  end;
+  if AId = 0 then
+    Exit;
+
+  Owner:=ALua.GetRefOwner;
+  if NOT Owner.FCallbacks.TryGetValue(AId, Entry) then
+    Exit;
+
+  Wrapper:=TLuaCallbackWrapper(Entry);
+  Wrapper.FRetired:=True;
+  if Wrapper.FRunning = 0 then
+    Owner.FCallbacks.Remove(AId);
 end;
 
-function TLuaCallbackWrapper.CallbackFunc(L: TLuaState): Integer;
+function TLuaCallbackWrapper.CallbackFunc(L: TLuaState; AOwner: TLua): Integer;
 var
   Lua: TLua;
   Args: TLuaArgs;
@@ -1330,8 +1329,9 @@ begin
   UserClass:=nil;
   AllowConstruct:=True;
 
-  // Get lua object
-  Lua:=TLua.Acquire(L);
+  Lua:=AOwner;
+  if AOwner.FState <> L then
+    Lua:=TLua.Volatile(L);
   try
     // Always create the results object, we need it anyways
     Results:=TLuaResults.Create(Lua);
@@ -1381,20 +1381,12 @@ begin
         // Is diz a blueprint? Can it be constructed?
         if Assigned(Blueprint) AND Blueprint.AllowConstruct then
         begin
-          try
-            FWrapperEvents.ClassConstruct(Lua, Blueprint, Args, UserClass, AllowConstruct);
-          finally
-            if AllowConstruct then
-            begin
-              // Construct the class
-              Clazz:=Blueprint.Construct;
-
-              // Set the user class object
-              Clazz.FUserClass:=UserClass;
-
-              // Push class to result list
-              Results.PushByRefId(Clazz.RefId);
-            end;
+          FWrapperEvents.ClassConstruct(Lua, Blueprint, Args, UserClass, AllowConstruct);
+          if AllowConstruct then
+          begin
+            Clazz:=Blueprint.Construct;
+            Clazz.FUserClass:=UserClass;
+            Results.PushByRefId(Clazz.RefId);
           end;
         end;
       end;
@@ -1577,39 +1569,16 @@ begin
       Result:=Results.Count;
     end;
   finally
-    // Free args object
-    if Assigned(Args) then
-    begin
+    try
       Args.Free;
-    end;
-
-    // Free results object
-    if Assigned(Results) then
-    begin
-      Results.Free;
-    end;
-
-    // Is this volatile? Free this shit...
-    if Lua.IsVolatile then
-    begin
-      Lua.Free;
-    end;
-  end;
-end;
-
-class procedure TLuaCallbackWrapper.CleanupRelease;
-begin
-  try
-    while CallbackWrappersRelease.Count > 0 do
-    begin
+    finally
       try
-        CallbackWrappersRelease[0].Free;
-      except
-        CallbackWrappersRelease.Delete(0);
+        Results.Free;
+      finally
+        if Lua <> AOwner then
+          Lua.Free;
       end;
     end;
-  finally
-    CallbackWrappersRelease.Clear;
   end;
 end;
 
@@ -1619,8 +1588,9 @@ constructor TLuaObject.Create(ALua: TLua; AType: TLuaObjectAcquisition = oaDefau
 begin
   inherited Create;
 
-  FLua:=ALua;
   FRefId:=LUA_NOREF;
+  ALua.CheckOwnerThread;
+  FLua:=ALua;
   FTyp:=LUA_TNONE;
 
   if AType = oaStackIndex then
@@ -1649,6 +1619,13 @@ begin
   end;
 
   Initialize;
+end;
+
+procedure TLuaObject.BeforeDestruction;
+begin
+  if Assigned(FLua) then
+    FLua.CheckOwnerThread;
+  inherited;
 end;
 
 destructor TLuaObject.Destroy;
@@ -1682,12 +1659,23 @@ begin
 end;
 
 function TLuaObject.CopyToRef: Integer;
+var
+  Owner: TLua;
 begin
+  Owner:=FLua.GetRefOwner;
   PushToStack;
-
   Result:=FLua.Stack.Ref(LUA_REGISTRYINDEX);
+  if Result = LUA_REFNIL then
+    Exit;
 
-  TLuaInternalCore.GetInstance.AddRef(Result, FLua.GetRefOwner);
+  try
+    if NOT Assigned(Owner.FTrackedRefs) then
+      Owner.FTrackedRefs:=TDictionary<Integer, Boolean>.Create;
+    Owner.FTrackedRefs.Add(Result, True);
+  except
+    FLua.Stack.UnRef(LUA_REGISTRYINDEX, Result);
+    raise;
+  end;
 end;
 
 procedure TLuaObject.UnRef;
@@ -2730,14 +2718,16 @@ end;
 
 procedure TLuaTable.BeginUpdate;
 begin
-  TLuaPlatform.AtomicIncrement(FUpdating);
+  FLua.CheckOwnerThread;
+  Inc(FUpdating);
 end;
 
 procedure TLuaTable.EndUpdate;
 begin
+  FLua.CheckOwnerThread;
   if FUpdating > 0 then
   begin
-    TLuaPlatform.AtomicDecrement(FUpdating);
+    Dec(FUpdating);
     if FUpdating = 0 then
     begin
       Iterate;
@@ -2891,6 +2881,7 @@ end;
 
 procedure TLuaTable.Update;
 begin
+  FLua.CheckOwnerThread;
   // Reiterate the table
   if FUpdating = 0 then
   begin
@@ -3139,7 +3130,7 @@ begin
 
   try
     // Execute the function
-    Res:=lua_pcall(FLua.State, FArgs.Count, LUA_MULTRET, 0);
+    Res:=FLua.Stack.PCall(FArgs.Count, LUA_MULTRET, 0);
     case Res of
       LUA_ERRRUN: raise ELuaExecuteException.Create('Runtime error');
       LUA_ERRMEM: raise ELuaExecuteException.Create('Memory allocation error');
@@ -3274,7 +3265,21 @@ begin
 end;
 
 destructor TLuaClassBlueprint.Destroy;
+var
+  Table: Integer;
 begin
+  if RefId >= 0 then
+  begin
+    Table:=PushToStack;
+    try
+      FLua.Stack.PushString('_blueprint');
+      FLua.Stack.PushNil;
+      FLua.Stack.RawSet(Table);
+    finally
+      PopFromStack;
+    end;
+  end;
+
   Finalize;
 
   FreeAndNil(FIndexPropertyLookup);
@@ -3286,10 +3291,10 @@ begin
   FreeAndNil(FProperties);
   FreeAndNil(FMethods);
 
-  TLuaCallbackWrapper.PrepareRelease(FLuaIndexHandler);
-  TLuaCallbackWrapper.PrepareRelease(FLuaCallHandler);
-  TLuaCallbackWrapper.PrepareRelease(FLuaNewHandler);
-  TLuaCallbackWrapper.PrepareRelease(FLuaGCHandler);
+  TLuaCallbackWrapper.Retire(FLua, FLuaIndexHandler);
+  TLuaCallbackWrapper.Retire(FLua, FLuaCallHandler);
+  TLuaCallbackWrapper.Retire(FLua, FLuaNewHandler);
+  TLuaCallbackWrapper.Retire(FLua, FLuaGCHandler);
 
   inherited;
 end;
@@ -3315,12 +3320,12 @@ begin
   FIndexPropertyLookup.Duplicates:=dupIgnore;
 
   // Properties
-  FLuaIndexHandler:=TLuaCallbackWrapper.New(LuaIndexHandler, LuaNewIndexHandler).Callback;
+  FLuaIndexHandler:=TLuaCallbackWrapper.New(FLua, LuaIndexHandler, LuaNewIndexHandler).Id;
   // Constructor
-  FLuaCallHandler:=TLuaCallbackWrapper.New(LuaCallHandler).Callback;
-  FLuaNewHandler:=TLuaCallbackWrapper.New(LuaNewHandler).Callback;
+  FLuaCallHandler:=TLuaCallbackWrapper.New(FLua, LuaCallHandler).Id;
+  FLuaNewHandler:=TLuaCallbackWrapper.New(FLua, LuaNewHandler).Id;
   // 'Destructor'
-  FLuaGCHandler:=TLuaCallbackWrapper.New(LuaGCHandler).Callback;
+  FLuaGCHandler:=TLuaCallbackWrapper.New(FLua, LuaGCHandler).Id;
 
   // Copy methods from parent class, if we have a parent
   if Assigned(FParent) then
@@ -3744,32 +3749,32 @@ begin
     FLua.Stack.SetTable(MetaTable);
 
     FLua.Stack.PushString('__index');
-    FLua.Stack.PushFunction(FLuaIndexHandler);
+    TLuaCallbackWrapper.Push(FLua.Stack, FLuaIndexHandler);
     FLua.Stack.SetTable(MetaTable);
 
     FLua.Stack.PushString('__newindex');
-    FLua.Stack.PushFunction(FLuaIndexHandler);
+    TLuaCallbackWrapper.Push(FLua.Stack, FLuaIndexHandler);
     FLua.Stack.SetTable(MetaTable);
 
     FLua.Stack.PushString('__gc');
-    FLua.Stack.PushFunction(FLuaGCHandler);
+    TLuaCallbackWrapper.Push(FLua.Stack, FLuaGCHandler);
     FLua.Stack.SetTable(MetaTable);
 
     if FIsInherited then
     begin
       FLua.Stack.PushString('__newindex');
-      FLua.Stack.PushFunction(FLuaIndexHandler);
+      TLuaCallbackWrapper.Push(FLua.Stack, FLuaIndexHandler);
       FLua.Stack.SetTable(MethodTable);
     end;
 
     if FAllowConstruct then
     begin
       FLua.Stack.PushString('__call');
-      FLua.Stack.PushFunction(FLuaCallHandler);
+      TLuaCallbackWrapper.Push(FLua.Stack, FLuaCallHandler);
       FLua.Stack.SetTable(MethodTable);
 
       FLua.Stack.PushString('new');
-      FLua.Stack.PushFunction(FLuaNewHandler);
+      TLuaCallbackWrapper.Push(FLua.Stack, FLuaNewHandler);
       FLua.Stack.SetTable(Methods);
     end else
     begin
@@ -3828,6 +3833,7 @@ procedure TLuaClassBlueprint.AddOrReplaceIndexProperty(AIndexPropertyEntry: Inde
 var
   IndexPropertyIndex: Integer;
 begin
+  FLua.CheckOwnerThread;
   IndexPropertyIndex:=FindIndexPropertyIndex(AIndexPropertyEntry.N);
 
   if IndexPropertyIndex >= 0 then
@@ -3845,6 +3851,7 @@ procedure TLuaClassBlueprint.AddOrReplaceMethod(AMethodEntry: MethodEntry);
 var
   MethodIndex: Integer;
 begin
+  FLua.CheckOwnerThread;
   MethodIndex:=FindMethodIndex(AMethodEntry.N);
 
   if MethodIndex >= 0 then
@@ -3862,6 +3869,7 @@ procedure TLuaClassBlueprint.AddOrReplaceProperty(APropertyEntry: PropertyEntry)
 var
   PropertyIndex: Integer;
 begin
+  FLua.CheckOwnerThread;
   PropertyIndex:=FindPropertyIndex(APropertyEntry.N);
 
   if PropertyIndex >= 0 then
@@ -3899,6 +3907,7 @@ end;
 
 procedure TLuaClassBlueprint.DeleteIndexProperty(AIndex: Integer);
 begin
+  FLua.CheckOwnerThread;
   if (AIndex >= 0) AND (AIndex < FIndexProperties.Count) then
   begin
     FIndexProperties.Delete(AIndex);
@@ -3908,6 +3917,7 @@ end;
 
 procedure TLuaClassBlueprint.DeleteMethod(AIndex: Integer);
 begin
+  FLua.CheckOwnerThread;
   if (AIndex >= 0) AND (AIndex < FMethods.Count) then
   begin
     FMethods.Delete(AIndex);
@@ -3917,6 +3927,7 @@ end;
 
 procedure TLuaClassBlueprint.DeleteProperty(AIndex: Integer);
 begin
+  FLua.CheckOwnerThread;
   if (AIndex >= 0) AND (AIndex < FProperties.Count) then
   begin
     FProperties.Delete(AIndex);
@@ -3932,7 +3943,7 @@ var
 begin
   DetachFromLuaRuntime;
 
-  FreeAndNil(FCleanupList);
+  FreeAndNil(FCallbackIds);
 
   try
     for I:=0 to FIndexProperties.Count - 1 do
@@ -4129,17 +4140,26 @@ begin
 end;
 
 procedure TLuaClass.DetachCallbackHandlers;
+var
+  Id: Int64;
 begin
-  if nil <> FLuaReleaseHandler then
+  if Assigned(FCallbackIds) AND Assigned(FLua) then
   begin
-    TLuaCallbackWrapper.PrepareRelease(FLuaReleaseHandler);
-    FLuaReleaseHandler:=nil;
+    for Id in FCallbackIds do
+      TLuaCallbackWrapper.Retire(FLua, Id);
+    FCallbackIds.Clear;
   end;
 
-  if nil <> FLuaInheritedHandler then
+  if FLuaReleaseHandler <> 0 then
   begin
-    TLuaCallbackWrapper.PrepareRelease(FLuaInheritedHandler);
-    FLuaInheritedHandler:=nil;
+    TLuaCallbackWrapper.Retire(FLua, FLuaReleaseHandler);
+    FLuaReleaseHandler:=0;
+  end;
+
+  if FLuaInheritedHandler <> 0 then
+  begin
+    TLuaCallbackWrapper.Retire(FLua, FLuaInheritedHandler);
+    FLuaInheritedHandler:=0;
   end;
 end;
 
@@ -4235,9 +4255,9 @@ begin
     FMethods:=THashedStringList.Create;
     FProperties:=THashedStringList.Create;
     FIndexProperties:=THashedStringList.Create;
-    FCleanupList:=TObjectList.Create;
-    FLuaReleaseHandler:=TLuaCallbackWrapper.New(LuaReleaseHandler).Callback;
-    FLuaInheritedHandler:=TLuaCallbackWrapper.New(LuaInheritedHandler).Callback;
+    FCallbackIds:=TList<Int64>.Create;
+    FLuaReleaseHandler:=TLuaCallbackWrapper.New(FLua, LuaReleaseHandler).Id;
+    FLuaInheritedHandler:=TLuaCallbackWrapper.New(FLua, LuaInheritedHandler).Id;
 
     // Create props
     for I:=0 to FBlueprint.FProperties.Count - 1 do
@@ -4277,12 +4297,12 @@ begin
 
     // Kind of destructor to release the assoc class
     FLua.Stack.PushString('release');
-    FLua.Stack.PushFunction(FLuaReleaseHandler);
+    TLuaCallbackWrapper.Push(FLua.Stack, FLuaReleaseHandler);
     FLua.Stack.SetTable(Table);
 
     // Class inherited method a direct alternative to the gloabal inherited function
     FLua.Stack.PushString('inherited');
-    FLua.Stack.PushFunction(FLuaInheritedHandler);
+    TLuaCallbackWrapper.Push(FLua.Stack, FLuaInheritedHandler);
     FLua.Stack.SetTable(Table);
 
     // Create methods
@@ -4296,14 +4316,14 @@ begin
           Method:=TLuaClassMethod.Create(Result, FBlueprint.FMethods[I].N, FBlueprint.FMethods[I].D);
 
           // Create the method callback wrapper
-          Wrap:=TLuaCallbackWrapper.New(Method);
+          Wrap:=TLuaCallbackWrapper.New(FLua, Method);
 
           // Register the method
           FLua.Stack.PushString(Method.Name);
-          FLua.Stack.PushFunction(Wrap.Callback);
+          TLuaCallbackWrapper.Push(FLua.Stack, Wrap.Id);
           FLua.Stack.SetTable(Table);
 
-          FCleanupList.Add(Wrap);
+          FCallbackIds.Add(Wrap.Id);
         end;
         mtLua:
         begin
@@ -4335,7 +4355,7 @@ begin
     for I:=0 to FIndexProperties.Count - 1 do
     begin
       // Create the property callback wrapper
-      Wrap:=TLuaCallbackWrapper.New(TLuaClassIndexProperty(FIndexProperties.Objects[I]));
+      Wrap:=TLuaCallbackWrapper.New(FLua, TLuaClassIndexProperty(FIndexProperties.Objects[I]));
 
       IndexTable:=FLua.Stack.NewTable;
 
@@ -4355,12 +4375,12 @@ begin
 
       // Add the getter
       FLua.Stack.PushString('__index');
-      FLua.Stack.PushFunction(Wrap.Callback);
+      TLuaCallbackWrapper.Push(FLua.Stack, Wrap.Id);
       lua_settable(FLua.State, MetaTable);
 
       // Add the setter
       FLua.Stack.PushString('__newindex');
-      FLua.Stack.PushFunction(Wrap.Callback);
+      TLuaCallbackWrapper.Push(FLua.Stack, Wrap.Id);
       lua_settable(FLua.State, MetaTable);
 
       lua_setmetatable(FLua.State, IndexTable);
@@ -4369,7 +4389,7 @@ begin
       lua_pushvalue(FLua.State, IndexTable);
       lua_rawset(FLua.State, Table);
 
-      FCleanupList.Add(Wrap);
+      FCallbackIds.Add(Wrap.Id);
 
       FLua.Stack.Pop;
     end;
@@ -4392,15 +4412,15 @@ var
 begin
   if NOT FIsReleased AND Assigned(FBlueprint) AND Assigned(FBlueprint.OnRelease) then
   begin
-    FBlueprint.OnRelease(FLua, Self, FUserClass);
     FIsReleased:=True;
+    FBlueprint.OnRelease(FLua, Self, FUserClass);
   end;
 
   if Assigned(FLua) AND (RefId <> LUA_NOREF) then
   begin
     Table:=PushToStack;
     try
-      if (lssDestroy <> FLua.FStatus) AND FLua.Stack.IsTable(Table) then
+      if FLua.Stack.IsTable(Table) then
       begin
         ClearField('_self');
         ClearField('_refid');
@@ -4642,8 +4662,9 @@ begin
   FLua:=ALua;
   FName:=ALibName;
   FFunctions:=TList<LibFunction>.Create;
+  FCallbackIds:=TList<Int64>.Create;
 
-  FLuaIndexHandler:=TLuaCallbackWrapper.New(LuaIndexHandler, LuaNewIndexHandler).Callback;
+  FLuaIndexHandler:=TLuaCallbackWrapper.New(FLua, LuaIndexHandler, LuaNewIndexHandler).Id;
 
   SetLength(FConstants, HASH_BUCKET_SIZE);
   for I:=0 to HASH_BUCKET_SIZE - 1 do
@@ -4652,17 +4673,27 @@ begin
   end;
 end;
 
+procedure TLuaLibrary.BeforeDestruction;
+begin
+  if Assigned(FLua) then
+    FLua.CheckOwnerThread;
+  inherited;
+end;
+
 destructor TLuaLibrary.Destroy;
 var
   I: Integer;
+  Id: Int64;
 begin
-  TLuaCallbackWrapper.Release(FLuaIndexHandler);
+  TLuaCallbackWrapper.Retire(FLua, FLuaIndexHandler);
 
   FLua.NotifyCleanup(Self, opRemove);
 
-  for I:=0 to FFunctions.Count - 1 do
+  if Assigned(FCallbackIds) then
   begin
-    TLuaCallbackWrapper.Release(FFunctions[I].C);
+    for Id in FCallbackIds do
+      TLuaCallbackWrapper.Retire(FLua, Id);
+    FreeAndNil(FCallbackIds);
   end;
 
   for I:=0 to Length(FConstants) - 1 do
@@ -4754,14 +4785,14 @@ begin
 
   for I:=0 to FFunctions.Count - 1 do
   begin
-    FLua.Stack.PushFunction(FFunctions[I].C);
+    TLuaCallbackWrapper.Push(FLua.Stack, FFunctions[I].C);
     FLua.Stack.SetField(Table, FFunctions[I].N);
   end;
 
   MetaTable:=FLua.Stack.NewTable;
-  FLua.Stack.PushFunction(FLuaIndexHandler);
+  TLuaCallbackWrapper.Push(FLua.Stack, FLuaIndexHandler);
   FLua.Stack.SetField(MetaTable, '__index');
-  FLua.Stack.PushFunction(FLuaIndexHandler);
+  TLuaCallbackWrapper.Push(FLua.Stack, FLuaIndexHandler);
   FLua.Stack.SetField(MetaTable, '__newindex');
   FLua.Stack.SetMetaTable(Table);
 
@@ -4774,6 +4805,7 @@ var
   Pos: Integer;
   Entry: LibConstant;
 begin
+  FLua.CheckOwnerThread;
   Entry.N:=AName;
   Entry.V:=AValue;
 
@@ -4792,13 +4824,15 @@ var
   Idx: Integer;
   Entry: LibFunction;
 begin
+  FLua.CheckOwnerThread;
   Entry.N:=AName;
-  Entry.C:=TLuaCallbackWrapper.New(ACallback).Callback;
+  Entry.C:=TLuaCallbackWrapper.New(FLua, ACallback).Id;
+  FCallbackIds.Add(Entry.C);
 
   Idx:=FindFunction(AName);
   if Idx >= 0 then
   begin
-    TLuaCallbackWrapper.Release(FFunctions[Idx].C);
+    // Existing Lua function references retain the old binding until the library is freed.
     FFunctions[Idx]:=Entry;
   end else
   begin
@@ -4812,7 +4846,9 @@ constructor TLua.Create;
 begin
   inherited Create;
 
-  // Initialize
+  FOwnerThread:=CurrentLuaThreadId;
+  FThreads:=TList<TLuaThread>.Create;
+  FCallbacks:=TObjectDictionary<Int64, TObject>.Create([doOwnsValues]);
   FCleanupList:=TObjectList.Create;
   FScriptSource:=TStringList.Create;
   FClassInheritor:=TLuaClassInheritor.Create(Self);
@@ -4824,6 +4860,8 @@ begin
 
   // Create lua state and open default libs
   FState:=lua_newstate(LuaDefaultAllocator, Self);
+  if NOT Assigned(FState) then
+    raise EOutOfMemory.Create('Could not allocate a Lua state.');
   luaL_openlibs(FState);
 
   // Store this instance to the state
@@ -4832,69 +4870,92 @@ begin
   lua_rawset(FState, LUA_REGISTRYINDEX);
 
   // Create the stack class
-  FStack:=TLuaStack.Create(FState);
+  FStack:=TLuaStack.Create(FState, Self);
 
   // Activate the class inheritor
   FClassInheritor.Activate;
+  FStatus:=lssReady;
 end;
 
 constructor TLua.Create(AState: TLuaState);
 begin
   inherited Create;
 
-  FStatus:=lssInitialize;
+  FOwnerThread:=CurrentLuaThreadId;
+  FVolatile:=True;
+  FState:=AState;
+  GetRefOwner.CheckOwnerThread;
 
-  // Initialize
+  FThreads:=TList<TLuaThread>.Create;
   FCleanupList:=TObjectList.Create;
   FScriptSource:=TStringList.Create;
-  FStack:=TLuaStack.Create(AState);
-  FClassInheritor:=TLuaClassInheritor.Create(Self);
+  FStack:=TLuaStack.Create(AState, GetRefOwner);
   FClassBlueprints:=TObjectList<TLuaClassBlueprint>.Create;
   FClassBlueprintLookup:=TLuaPlatform.NewHashedStringList(dupIgnore, False);
   FErrorHandlers:=TInterfaceList.Create;
   FFunctions:=THashedStringList.Create;
   ClearLastError;
 
-  // Save state
-  FState:=AState;
-
-  // Flag this as volatile, we do not want to do our stuff with this state
-  FVolatile:=True;
-
-  // Activate the class inheritor
-  FClassInheritor.Activate;
-
   FStatus:=lssReady;
+end;
+
+procedure TLua.CheckOwnerThread;
+begin
+  CheckLuaThread(FOwnerThread);
+end;
+
+function TLua.GetState: TLuaState;
+begin
+  CheckOwnerThread;
+  Result:=FState;
+  if NOT Assigned(Result) then
+    raise ELuaThreadError.Create('The Lua state is closed.');
+end;
+
+function TLua.GetStack: TLuaStack;
+begin
+  CheckOwnerThread;
+  Result:=FStack;
+end;
+
+procedure TLua.BeforeDestruction;
+begin
+  CheckOwnerThread;
+  if (FStatus = lssDestroy) OR (FActiveCalls <> 0) then
+    raise ELuaThreadError.Create('The Lua state cannot be freed during execution or shutdown.');
+  inherited;
 end;
 
 destructor TLua.Destroy;
 begin
   FStatus:=lssDestroy;
 
-  // Execute pre-cleanup actions
   PreCleanup;
-
-  // Free objects that depend on the state
   FreeAndNil(FCleanupList);
-  FreeAndNil(FClassInheritor);
   FreeAndNil(FClassBlueprintLookup);
   FreeAndNil(FClassBlueprints);
   FreeAndNil(FFunctions);
 
-  // Free the state
-  if NOT FVolatile then
+  if NOT FVolatile AND Assigned(FState) then
   begin
     try
       lua_close(FState);
     finally
       FState:=nil;
     end;
-
-    // Cleanup the callback wrappers that where still requierd by the state...
-    TLuaCallbackWrapper.CleanupRelease;
   end;
 
-  // Free the other stuff
+  if Assigned(FThreads) then
+  begin
+    while FThreads.Count > 0 do
+      FThreads.Last.Detach(FVolatile);
+    FreeAndNil(FThreads);
+  end;
+
+  // Lua finalizers can still call published functions during lua_close.
+  FreeAndNil(FCallbacks);
+  FreeAndNil(FClassInheritor);
+  FreeAndNil(FTrackedRefs);
   FreeAndNil(FStack);
   FreeAndNil(FScriptSource);
   FreeAndNil(FErrorHandlers);
@@ -4904,16 +4965,8 @@ end;
 
 class function TLua.Acquire(AState: TLuaState): TLua;
 begin
-  // Get the TLua instace from the state
-  lua_pushliteral(AState, '__TLua');
-  lua_rawget(AState, LUA_REGISTRYINDEX);
-  Result:=Pointer(lua_topointer(AState, -1));
-
-  // Pop the value from the stack
-  lua_pop(AState, 1);
-
-  // Is the acquired state the same we are awaiting
-  if Result.State <> AState then
+  Result:=FindOwnedLua(AState);
+  if (NOT Assigned(Result)) OR (Result.State <> AState) then
   begin
     Result:=TLua.Volatile(AState);
   end;
@@ -4923,7 +4976,11 @@ function TLua.GetClasses(AName: String): TLuaClassBlueprint;
 var
   Idx: Integer;
 begin
+  CheckOwnerThread;
   Result:=nil;
+  if NOT Assigned(FClassBlueprintLookup) then
+    Exit;
+
   Idx:=FClassBlueprintLookup.IndexOf(AName);
   if Idx >= 0 then
     Result:=TLuaClassBlueprint(FClassBlueprintLookup.Objects[Idx]);
@@ -4947,7 +5004,7 @@ begin
   try
     ScriptSource:=AnsiString(Trim(FScriptSource.Text));
     ScriptName:=AnsiString(FScriptName);
-    Res:=luaL_loadbuffer(FState, PAnsiChar(ScriptSource), Length(ScriptSource), PAnsiChar(ScriptName));
+    Res:=luaL_loadbuffer(State, PAnsiChar(ScriptSource), Length(ScriptSource), PAnsiChar(ScriptName));
 
     case Res of
       LUA_ERRSYNTAX: raise ELuaLoadException.Create('Syntax error during precompilation');
@@ -4959,7 +5016,7 @@ begin
       raise ELuaLoadException.Create('Cannot load buffer for script');
     end;
 
-    Res:=lua_pcall(FState, 0, LUA_MULTRET, 0);
+    Res:=Stack.PCall(0, LUA_MULTRET, 0);
 
     case Res of
       LUA_ERRRUN: raise ELuaExecuteException.Create('Runtime error');
@@ -4975,38 +5032,38 @@ begin
       // Set exception props
       E.FName:=FScriptName;
       E.FCode:=Res;
-      E.FLuaMessage:=FStack.ToString(-1);
+      E.FLuaMessage:=Stack.ToString(-1);
 
       // Process the error
       HandleLuaError(E);
 
       // Remove the error msg from the stack
-      FStack.Pop;
+      Stack.Pop;
     end;
   end;
 end;
 
 function TLua.ExecuteDirect(ASource: String): Boolean;
 var
-  State: TLuaState;
+  Coroutine: TLuaState;
   RefId: Integer;
   Res: Integer;
   ContextName: String;
 begin
   Res:=0;
-  State:=lua_newthread(FState);
+  Coroutine:=lua_newthread(State);
   ClearLastError;
 
   ContextName:=Trim(FScriptName);
   if ContextName = '' then
     ContextName:='<direct>';
 
-  RefId:=luaL_ref(FState, LUA_REGISTRYINDEX);
+  RefId:=luaL_ref(State, LUA_REGISTRYINDEX);
   try
     Result:=False;
 
     try
-      Res:=luaL_loadstring(State, PAnsiChar(AnsiString(ASource)));
+      Res:=luaL_loadstring(Coroutine, PAnsiChar(AnsiString(ASource)));
 
       case Res of
         LUA_ERRSYNTAX: raise ELuaLoadException.Create('Syntax error during precompilation');
@@ -5018,7 +5075,7 @@ begin
         raise ELuaLoadException.Create('Cannot load string for script');
       end;
 
-      Res:=lua_pcall(State, 0, LUA_MULTRET, 0);
+      Res:=ProtectedLuaCall(GetRefOwner, Coroutine, 0, LUA_MULTRET, 0);
 
       case Res of
         LUA_ERRRUN: raise ELuaExecuteException.Create('Runtime error');
@@ -5033,15 +5090,15 @@ begin
       begin
         E.FName:=ContextName;
         E.FCode:=Res;
-        E.FLuaMessage:=String(StrPas(lua_tostring(State, -1)));
+        E.FLuaMessage:=String(StrPas(lua_tostring(Coroutine, -1)));
 
         HandleLuaError(E);
 
-        lua_pop(State, 1);
+        lua_pop(Coroutine, 1);
       end;
     end;
   finally
-    luaL_unref(FState, LUA_REGISTRYINDEX, RefId);
+    luaL_unref(State, LUA_REGISTRYINDEX, RefId);
   end;
 end;
 
@@ -5054,7 +5111,11 @@ function TLua.GetFunctions(Name: String): TLuaFunction;
 var
   Idx: Integer;
 begin
+  CheckOwnerThread;
   Result:=nil;
+
+  if NOT Assigned(FFunctions) then
+    Exit;
 
   Idx:=FFunctions.IndexOf(Name);
   if Idx >= 0 then
@@ -5063,17 +5124,21 @@ end;
 
 function TLua.GetGlobals(Name: String): Variant;
 begin
-  FStack.GetGlobal(Name);
-  Result:=FStack.ToVariant(-1);
+  Stack.GetGlobal(Name);
+  Result:=Stack.ToVariant(-1);
 end;
 
 function TLua.GetTables(Name: String): TLuaTable;
 begin
+  CheckOwnerThread;
+  if NOT Assigned(FCleanupList) then
+    raise ELuaThreadError.Create('The Lua state is closing.');
+
   Result:=nil;
 
-  FStack.GetGlobal(Name);
+  Stack.GetGlobal(Name);
   try
-    if FStack.IsTable(-1) then
+    if Stack.IsTable(-1) then
     begin
       Result:=TLuaTable.New(Self, -1);
       Result.FName:=Name;
@@ -5081,7 +5146,7 @@ begin
       FCleanupList.Add(Result);
     end;
   finally
-    FStack.Pop;
+    Stack.Pop;
   end;
 end;
 
@@ -5122,6 +5187,10 @@ end;
 
 function TLua.NewValue(AValue: Variant; AName: String = ''): TLuaValue;
 begin
+  CheckOwnerThread;
+  if NOT Assigned(FCleanupList) then
+    raise ELuaThreadError.Create('The Lua state is closing.');
+
   Result:=nil;
 
   try
@@ -5131,7 +5200,7 @@ begin
     if AName <> '' then
     begin
       Result.PushToStack;
-      FStack.SetGlobal(AName);
+      Stack.SetGlobal(AName);
     end;
   finally
     FCleanupList.Add(Result);
@@ -5140,6 +5209,10 @@ end;
 
 function TLua.NewClass(AName: String): TLuaClassBlueprint;
 begin
+  CheckOwnerThread;
+  if NOT Assigned(FClassBlueprints) then
+    raise ELuaThreadError.Create('The Lua state is closing.');
+
   Result:=nil;
 
   try
@@ -5153,6 +5226,10 @@ end;
 
 function TLua.NewLibrary(AName: String): TLuaLibrary;
 begin
+  CheckOwnerThread;
+  if NOT Assigned(FCleanupList) then
+    raise ELuaThreadError.Create('The Lua state is closing.');
+
   Result:=nil;
 
   try
@@ -5164,6 +5241,10 @@ end;
 
 function TLua.NewTable(AName: String = ''): TLuaTable;
 begin
+  CheckOwnerThread;
+  if NOT Assigned(FCleanupList) then
+    raise ELuaThreadError.Create('The Lua state is closing.');
+
   Result:=nil;
 
   try
@@ -5175,9 +5256,11 @@ end;
 
 function TLua.NewThread: TLuaThread;
 begin
-  Result:=TLuaThread.Create(Self);
+  CheckOwnerThread;
+  if FStatus = lssDestroy then
+    raise ELuaThreadError.Create('The Lua state is closing.');
 
-  TLuaInternalCore.GetInstance.RegisterThread(Result);
+  Result:=TLuaThread.Create(Self);
 end;
 
 procedure TLua.NotifyCleanup(ASubject: TObject; AOperation: TOperation);
@@ -5207,96 +5290,89 @@ procedure TLua.PreCleanup;
 var
   I: Integer;
 begin
-  for I:=0 to FFunctions.Count - 1 do
-    FFunctions.Objects[I].Free;
+  if Assigned(FFunctions) then
+    for I:=0 to FFunctions.Count - 1 do
+      FFunctions.Objects[I].Free;
 
-  for I:=0 to FClassBlueprints.Count - 1 do
-    FClassBlueprints[I].CleanupInstances;
+  if Assigned(FClassBlueprints) then
+    for I:=0 to FClassBlueprints.Count - 1 do
+      FClassBlueprints[I].CleanupInstances;
 end;
 
 function TLua.PushAndUnref(ARefId: Integer): Integer;
+var
+  Refs: TDictionary<Integer, Boolean>;
 begin
-  if TLuaInternalCore.GetInstance.HasRef(ARefId, GetRefOwner) then
+  Refs:=GetRefOwner.FTrackedRefs;
+  if Assigned(Refs) AND Refs.ContainsKey(ARefId) then
   begin
-    Result:=FStack.RawGetI(LUA_REGISTRYINDEX, ARefId);
-
-    TLuaInternalCore.GetInstance.RemoveRef(ARefId, GetRefOwner);
-
-    FStack.UnRef(LUA_REGISTRYINDEX, ARefId);
+    Refs.Remove(ARefId);
+    Result:=Stack.RawGetI(LUA_REGISTRYINDEX, ARefId);
+    Stack.UnRef(LUA_REGISTRYINDEX, ARefId);
   end else
   begin
-    Result:=FStack.PushNil;
+    Result:=Stack.PushNil;
   end;
 end;
 
 function TLua.PushRef(ARefId: Integer): Integer;
+var
+  Refs: TDictionary<Integer, Boolean>;
 begin
-  if TLuaInternalCore.GetInstance.HasRef(ARefId, GetRefOwner) then
-  begin
-    Result:=FStack.RawGetI(LUA_REGISTRYINDEX, ARefId);
-  end else
-  begin
-    Result:=FStack.PushNil;
-  end;
+  Refs:=GetRefOwner.FTrackedRefs;
+  if Assigned(Refs) AND Refs.ContainsKey(ARefId) then
+    Result:=Stack.RawGetI(LUA_REGISTRYINDEX, ARefId)
+  else
+    Result:=Stack.PushNil;
 end;
 
 procedure TLua.RegisterCFunction(AName: String; AFunc: TLuaCFunctionEvent);
 begin
-  lua_register(FState, PAnsiChar(AnsiString(AName)), AFunc);
+  lua_register(State, PAnsiChar(AnsiString(AName)), AFunc);
 end;
 
 procedure TLua.RegisterFunction(AName: String; AFunc: TLuaFunctionEvent);
 var
   Wrapper: TLuaCallbackWrapper;
 begin
-  Wrapper:=TLuaCallbackWrapper.New(AFunc);
-  try
-    FStack.PushFunction(Wrapper.Callback);
-    FStack.SetGlobal(AName);
-  finally
-    FCleanupList.Add(Wrapper);
-  end;
+  Wrapper:=TLuaCallbackWrapper.New(Self, AFunc);
+  TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
+  Stack.SetGlobal(AName);
 end;
 
 procedure TLua.RegisterMethod(AName: String; AMethod: TLuaMethodEvent);
 var
   Wrapper: TLuaCallbackWrapper;
 begin
-  Wrapper:=TLuaCallbackWrapper.New(AMethod);
-  try
-    FStack.PushFunction(Wrapper.Callback);
-    FStack.SetGlobal(AName);
-  finally
-    FCleanupList.Add(Wrapper);
-  end;
+  Wrapper:=TLuaCallbackWrapper.New(Self, AMethod);
+  TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
+  Stack.SetGlobal(AName);
 end;
 
 procedure TLua.RegisterProcedure(AName: String; AProc: TLuaProcedure);
 var
   Wrapper: TLuaCallbackWrapper;
 begin
-  Wrapper:=TLuaCallbackWrapper.New(AProc);
-  try
-    FStack.PushFunction(Wrapper.Callback);
-    FStack.SetGlobal(AName);
-  finally
-    FCleanupList.Add(Wrapper);
-  end;
+  Wrapper:=TLuaCallbackWrapper.New(Self, AProc);
+  TLuaCallbackWrapper.Push(Stack, Wrapper.Id);
+  Stack.SetGlobal(AName);
 end;
 
 procedure TLua.SetGlobals(Name: String; const Value: Variant);
 begin
-  FStack.PushVariant(Value);
-  FStack.SetGlobal(Name);
+  Stack.PushVariant(Value);
+  Stack.SetGlobal(Name);
 end;
 
 procedure TLua.SetScriptSource(const Value: TStrings);
 begin
+  CheckOwnerThread;
   FScriptSource.Assign(Value);
 end;
 
 procedure TLua.SetScriptText(const Value: String);
 begin
+  CheckOwnerThread;
   FScriptSource.Text:=Value;
 end;
 
@@ -5308,60 +5384,71 @@ begin
     Value.PushToStack;
   end else
   begin
-    FStack.PushNil;
+    Stack.PushNil;
   end;
 
-  FStack.SetGlobal(Name);
+  Stack.SetGlobal(Name);
 end;
 
 procedure TLua.HandleLuaError(AException: ELuaException);
 var
   I: Integer;
+  Handlers: Array of ILuaErrorHandler;
+  Handler: ILuaErrorHandler;
+  Owner: TLua;
 begin
+  Owner:=GetRefOwner;
   FLastErrorName:=AException.Name;
   FLastErrorCode:=AException.Code;
   FLastErrorMessage:=AException.Message;
   FLastErrorLuaMessage:=AException.LuaMessage;
 
-  for I:=0 to FErrorHandlers.Count - 1 do
-  begin
-    if AException IS ELuaLoadException then
+  SetLength(Handlers, FErrorHandlers.Count);
+  for I:=0 to High(Handlers) do
+    Handlers[I]:=ILuaErrorHandler(FErrorHandlers[I]);
+
+  Inc(Owner.FActiveCalls);
+  try
+    for Handler in Handlers do
     begin
-      ILuaErrorHandler(FErrorHandlers[I]).OnScriptLoadError(AException.Name, AException.Message, AException.Code, AException.LuaMessage);
-    end else
-    if AException IS ELuaExecuteException then
-    begin
-      ILuaErrorHandler(FErrorHandlers[I]).OnScriptExecutionError(AException.Name, AException.Message, AException.Code, AException.LuaMessage);
+      if AException IS ELuaLoadException then
+        Handler.OnScriptLoadError(AException.Name, AException.Message, AException.Code, AException.LuaMessage)
+      else
+      if AException IS ELuaExecuteException then
+        Handler.OnScriptExecutionError(AException.Name, AException.Message, AException.Code, AException.LuaMessage);
     end;
+  finally
+    Dec(Owner.FActiveCalls);
   end;
 end;
 
 function TLua.GetRefOwner: TLua;
+var
+  Owner: TLua;
 begin
+  CheckOwnerThread;
   Result:=Self;
 
   if FVolatile then
   begin
-    lua_pushliteral(FState, '__TLua');
-    lua_rawget(FState, LUA_REGISTRYINDEX);
-    try
-      if lua_islightuserdata(FState, -1) then
-      begin
-        Result:=Pointer(lua_topointer(FState, -1));
-      end;
-    finally
-      lua_pop(FState, 1);
+    Owner:=FindOwnedLua(State);
+    if Assigned(Owner) then
+    begin
+      Owner.CheckOwnerThread;
+      Result:=Owner;
     end;
   end;
 end;
 
 function TLua.GetScriptText: String;
 begin
+  CheckOwnerThread;
   Result:=FScriptSource.Text;
 end;
 
 procedure TLua.ClearLastError;
 begin
+  CheckOwnerThread;
   FLastErrorCode:=LUA_OK;
   FLastErrorName:='';
   FLastErrorMessage:='';
@@ -5370,23 +5457,27 @@ end;
 
 function TLua.IntroduceFunction(AName: String): Boolean;
 begin
+  CheckOwnerThread;
   Result:=False;
+  if NOT Assigned(FFunctions) then
+    Exit;
 
-  FStack.GetGlobal(AName);
+  Stack.GetGlobal(AName);
   try
-    if FStack.IsFunction(-1) AND (FFunctions.IndexOf(AName) < 0) then
+    if Stack.IsFunction(-1) AND (FFunctions.IndexOf(AName) < 0) then
     begin
       FFunctions.AddObject(AName, TLuaFunction.New(Self, -1));
 
       Result:=True;
     end;
   finally
-    FStack.Pop;
+    Stack.Pop;
   end;
 end;
 
 procedure TLua.RegisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
 begin
+  CheckOwnerThread;
   if FErrorHandlers.IndexOf(AErrorHandler) < 0 then
   begin
     FErrorHandlers.Add(AErrorHandler);
@@ -5395,6 +5486,7 @@ end;
 
 procedure TLua.UnregisterErrorHandler(const AErrorHandler: ILuaErrorHandler);
 begin
+  CheckOwnerThread;
   if FErrorHandlers.IndexOf(AErrorHandler) >= 0 then
   begin
     FErrorHandlers.Remove(AErrorHandler);
@@ -5407,44 +5499,69 @@ constructor TLuaThread.Create(ALua: TLua);
 begin
   inherited Create;
 
+  ALua.CheckOwnerThread;
   FLua:=ALua;
-  FOwned:=True;
+  FRefId:=LUA_NOREF;
   FThread:=lua_newthread(FLua.State);
   FRefId:=luaL_ref(FLua.State, LUA_REGISTRYINDEX);
 
-  FStack:=TLuaStack.Create(FThread);
+  FStack:=TLuaStack.Create(FThread, FLua.GetRefOwner);
+  FLua.FThreads.Add(Self);
 end;
 
 constructor TLuaThread.Create(ALua: TLua; AStackIdx: Integer);
 begin
   inherited Create;
 
+  ALua.CheckOwnerThread;
   FLua:=ALua;
-  FOwned:=False;
   FRefId:=LUA_NOREF;
 
-  if FLua.Stack.IsThread(AStackIdx) then
-  begin
-    FThread:=FLua.Stack.ToThread(AStackIdx);
-  end;
+  FThread:=FLua.Stack.ToThread(AStackIdx);
+  if NOT Assigned(FThread) then
+    raise ELuaException.Create('The stack entry is not a Lua coroutine.');
 
-  FStack:=TLuaStack.Create(FThread);
+  FLua.Stack.PushValue(AStackIdx);
+  FRefId:=FLua.Stack.Ref(LUA_REGISTRYINDEX);
+  FStack:=TLuaStack.Create(FThread, FLua.GetRefOwner);
+  FLua.FThreads.Add(Self);
+end;
+
+procedure TLuaThread.BeforeDestruction;
+begin
+  if Assigned(FLua) then
+    FLua.CheckOwnerThread;
+  inherited;
 end;
 
 destructor TLuaThread.Destroy;
 begin
+  Detach(True);
   FreeAndNil(FStack);
 
-  if FOwned AND Assigned(FThread) then
-  begin
-    // Unref the thread
-    luaL_unref(FLua.State, LUA_REGISTRYINDEX, FRefId);
-
-    // Force GC, this will cleanup the thread
-    lua_gc(FLua.State, LUA_GCCOLLECT, 0);
-  end;
-
   inherited;
+end;
+
+procedure TLuaThread.Detach(AUnref: Boolean);
+var
+  Lua: TLua;
+begin
+  Lua:=FLua;
+  if NOT Assigned(Lua) then
+    Exit;
+
+  FLua:=nil;
+  FThread:=nil;
+  if Assigned(FStack) then
+  begin
+    FStack.FState:=nil;
+    FStack.FOwner:=nil;
+  end;
+  Lua.FThreads.Remove(Self);
+
+  if AUnref AND (FRefId >= 0) then
+    Lua.Stack.UnRef(LUA_REGISTRYINDEX, FRefId);
+  FRefId:=LUA_NOREF;
 end;
 
 function TLuaThread.Execute(AString: String): Boolean;
@@ -5453,6 +5570,10 @@ var
   ContextName: String;
   E: ELuaException;
 begin
+  if NOT Assigned(FLua) then
+    raise ELuaThreadError.Create('The Lua coroutine is closed.');
+  FLua.CheckOwnerThread;
+
   Result:=False;
   Res:=0;
   FLastErrorCode:=LUA_OK;
@@ -5483,7 +5604,7 @@ begin
       raise ELuaLoadException.Create('Cannot load string for thread');
     end;
 
-    Res:=lua_pcallk(FThread, 0, LUA_MULTRET, 0, nil, nil);
+    Res:=FStack.PCall(0, LUA_MULTRET, 0);
 
     case Res of
       LUA_ERRRUN: raise ELuaExecuteException.Create('Runtime error');
@@ -5516,11 +5637,21 @@ end;
 
 { TLuaStack }
 
-constructor TLuaStack.Create(AState: TLuaState);
+constructor TLuaStack.Create(AState: TLuaState; AOwner: TLua);
 begin
   inherited Create;
 
   FState:=AState;
+  FOwnerThread:=CurrentLuaThreadId;
+  FOwner:=AOwner;
+end;
+
+function TLuaStack.CheckedState: TLuaState;
+begin
+  CheckLuaThread(FOwnerThread);
+  Result:=FState;
+  if NOT Assigned(Result) then
+    raise ELuaThreadError.Create('The Lua stack is closed.');
 end;
 
 procedure TLuaStack.DumpToStdOut;
@@ -5529,96 +5660,96 @@ var
 begin
   for I:=1 to Top do
   begin
-    WriteLn(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(FState, I)] + '): ' + VarToStrDef(luaL_tovariant(FState, I), '')));
+    WriteLn(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(CheckedState, I)] + '): ' + VarToStrDef(luaL_tovariant(CheckedState, I), '')));
   end;
 end;
 
 procedure TLuaStack.CopyTable(ASource, ADest, AMeta: Integer);
 begin
-  luaL_copytable(FState, ASource, ADest, AMeta);
+  luaL_copytable(CheckedState, ASource, ADest, AMeta);
 end;
 
 function TLuaStack.GetGlobal(AName: String): Integer;
 begin
-  lua_getglobal(FState, PAnsiChar(AnsiString(AName)));
-  Result:=lua_gettop(FState);
+  lua_getglobal(CheckedState, PAnsiChar(AnsiString(AName)));
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.GetMetaTable(AName: String): Integer;
 begin
-  luaL_getmetatable(FState, PAnsiChar(AnsiString(AName)));
-  Result:=lua_gettop(FState);
+  luaL_getmetatable(CheckedState, PAnsiChar(AnsiString(AName)));
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.IsBoolean(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isboolean(FState, AIndex);
+  Result:=lua_isboolean(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNumber(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isnumber(FState, AIndex);
+  Result:=lua_isnumber(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsFunction(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isfunction(FState, AIndex);
+  Result:=lua_isfunction(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsInteger(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isinteger(FState, AIndex);
+  Result:=lua_isinteger(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNil(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isnil(FState, AIndex);
+  Result:=lua_isnil(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsNone(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isnone(FState, AIndex);
+  Result:=lua_isnone(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsPointer(AIndex: Integer): Boolean;
 begin
-  Result:=lua_islightuserdata(FState, AIndex);
+  Result:=lua_islightuserdata(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsString(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isstring(FState, AIndex);
+  Result:=lua_isstring(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsTable(AIndex: Integer): Boolean;
 begin
-  Result:=lua_istable(FState, AIndex);
+  Result:=lua_istable(CheckedState, AIndex);
 end;
 
 function TLuaStack.IsThread(AIndex: Integer): Boolean;
 begin
-  Result:=lua_isthread(FState, AIndex);
+  Result:=lua_isthread(CheckedState, AIndex);
 end;
 
 function TLuaStack.NewMetaTable(AName: String): Integer;
 begin
   Result:=-1;
 
-  if luaL_newmetatable(FState, PAnsiChar(AnsiString(AName))) <> 0 then
+  if luaL_newmetatable(CheckedState, PAnsiChar(AnsiString(AName))) <> 0 then
   begin
-    Result:=lua_gettop(FState);
+    Result:=lua_gettop(CheckedState);
   end;
 end;
 
 function TLuaStack.NewTable: Integer;
 begin
-  lua_newtable(FState);
-  Result:=lua_gettop(FState);
+  lua_newtable(CheckedState);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.Next(AIndex: Integer): Boolean;
 begin
-  Result:=lua_next(FState, AIndex) <> 0;
+  Result:=lua_next(CheckedState, AIndex) <> 0;
 end;
 
 procedure TLuaStack.DumpToDebugOut;
@@ -5627,200 +5758,200 @@ var
 begin
   for I:=1 to Top do
   begin
-    if lua_type(FState, I) IN [LUA_TNIL, LUA_TBOOLEAN, LUA_TNUMBER, LUA_TSTRING] then
+    if lua_type(CheckedState, I) IN [LUA_TNIL, LUA_TBOOLEAN, LUA_TNUMBER, LUA_TSTRING] then
     begin
-      TLuaPlatform.DebugOut(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(FState, I)] + '): ' + VarToStrDef(luaL_tovariant(FState, I), '')));
+      TLuaPlatform.DebugOut(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(CheckedState, I)] + '): ' + VarToStrDef(luaL_tovariant(CheckedState, I), '')));
     end else
     begin
-      TLuaPlatform.DebugOut(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(FState, I)] + '): <can not dump>'));
+      TLuaPlatform.DebugOut(String(IntToStr(I) + '# (' + LUA_TYPES[lua_type(CheckedState, I)] + '): <can not dump>'));
     end;
   end;
 end;
 
 function TLuaStack.PCall(AArgsCount, AResultCount, AErrorFuncIdx: Integer): Integer;
 begin
-  Result:=lua_pcall(FState, AArgsCount, AResultCount, AErrorFuncIdx);
+  Result:=ProtectedLuaCall(FOwner, CheckedState, AArgsCount, AResultCount, AErrorFuncIdx);
 end;
 
 procedure TLuaStack.Pop(ACount: Integer);
 begin
-  lua_pop(FState, ACount);
+  lua_pop(CheckedState, ACount);
 end;
 
 function TLuaStack.PushBoolean(AValue: Boolean): Integer;
 begin
-  lua_pushboolean(FState, AValue);
-  Result:=lua_gettop(FState);
+  lua_pushboolean(CheckedState, AValue);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushNumber(AValue: Double): Integer;
 begin
-  lua_pushnumber(FState, AValue);
-  Result:=lua_gettop(FState);
+  lua_pushnumber(CheckedState, AValue);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushFunction(AValue: TLuaCallbackHandle): Integer;
 begin
-  TLuaPlatform.PushCallback(FState, AValue, TLuaCallbackWrapper.CallbackClosure);
-  Result:=lua_gettop(FState);
+  lua_pushcfunction(CheckedState, TLuaPlatform.CFunction(AValue));
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushInteger(AValue: Int64): Integer;
 begin
-  lua_pushinteger(FState, AValue);
-  Result:=lua_gettop(FState);
+  lua_pushinteger(CheckedState, AValue);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushNil: Integer;
 begin
-  lua_pushnil(FState);
-  Result:=lua_gettop(FState);
+  lua_pushnil(CheckedState);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushPointer(AValue: Pointer): Integer;
 begin
-  lua_pushlightuserdata(FState, AValue);
-  Result:=lua_gettop(FState);
+  lua_pushlightuserdata(CheckedState, AValue);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushString(AValue: String): Integer;
 begin
-  lua_pushliteral(FState, PAnsiChar(AnsiString(AValue)));
-  Result:=lua_gettop(FState);
+  lua_pushliteral(CheckedState, PAnsiChar(AnsiString(AValue)));
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushValue(AIndex: Integer): Integer;
 begin
-  lua_pushvalue(FState, AIndex);
-  Result:=lua_gettop(FState);
+  lua_pushvalue(CheckedState, AIndex);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.PushVariant(AValue: Variant): Integer;
 begin
-  luaL_pushvariant(FState, AValue);
-  Result:=lua_gettop(FState);
+  luaL_pushvariant(CheckedState, AValue);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.RawGet(AIndex: Integer): Integer;
 begin
-  lua_rawget(FState, AIndex);
-  Result:=lua_gettop(FState);
+  lua_rawget(CheckedState, AIndex);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.RawGetI(AIndex: Integer; AKey: NativeInt): Integer;
 begin
-  lua_rawgeti(FState, AIndex, AKey);
-  Result:=lua_gettop(FState);
+  lua_rawgeti(CheckedState, AIndex, AKey);
+  Result:=lua_gettop(CheckedState);
 end;
 
 procedure TLuaStack.RawSet(AIndex: Integer);
 begin
-  lua_rawset(FState, AIndex);
+  lua_rawset(CheckedState, AIndex);
 end;
 
 procedure TLuaStack.RawSetI(AIndex: Integer; AKey: NativeInt);
 begin
-  lua_rawseti(FState, AIndex, AKey);
+  lua_rawseti(CheckedState, AIndex, AKey);
 end;
 
 function TLuaStack.Ref(ATable: Integer): Integer;
 begin
-  Result:=luaL_ref(FState, ATable);
+  Result:=luaL_ref(CheckedState, ATable);
 end;
 
 procedure TLuaStack.Remove(AIndex: Integer);
 begin
-  lua_remove(FState, AIndex);
+  lua_remove(CheckedState, AIndex);
 end;
 
 procedure TLuaStack.SetField(ATableIndex: Integer; AName: String);
 begin
-  lua_setfield(FState, ATableIndex, PAnsiChar(AnsiString(AName)));
+  lua_setfield(CheckedState, ATableIndex, PAnsiChar(AnsiString(AName)));
 end;
 
 procedure TLuaStack.SetFuncs(AFuncs: TLuaReg; ANumUpvalues: Integer);
 begin
-  luaL_setfuncs(FState, AFuncs, ANumUpvalues);
+  luaL_setfuncs(CheckedState, AFuncs, ANumUpvalues);
 end;
 
 procedure TLuaStack.SetGlobal(AName: String);
 begin
-  lua_setglobal(FState, PAnsiChar(AnsiString(AName)));
+  lua_setglobal(CheckedState, PAnsiChar(AnsiString(AName)));
 end;
 
 procedure TLuaStack.SetMetaTable(AObjectIndex: Integer);
 begin
-  lua_setmetatable(FState, AObjectIndex);
+  lua_setmetatable(CheckedState, AObjectIndex);
 end;
 
 procedure TLuaStack.SetTable(AIndex: Integer);
 begin
-  lua_settable(FState, AIndex);
+  lua_settable(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToBoolean(AIndex: Integer): Boolean;
 begin
-  Result:=lua_toboolean(FState, AIndex);
+  Result:=lua_toboolean(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToNumber(AIndex: Integer): Double;
 begin
-  Result:=lua_tonumber(FState, AIndex);
+  Result:=lua_tonumber(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToFunction(AIndex: Integer): TLuaCFunctionEvent;
 begin
-  Result:=lua_tocfunction(FState, AIndex);
+  Result:=lua_tocfunction(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToInteger(AIndex: Integer): Int64;
 begin
-  Result:=lua_tointeger(FState, AIndex);
+  Result:=lua_tointeger(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToPointer(AIndex: Integer): Pointer;
 begin
-  Result:=lua_topointer(FState, AIndex);
+  Result:=lua_topointer(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToString(AIndex: Integer): String;
 begin
-  Result:=String(StrPas(lua_tostring(FState, AIndex)));
+  Result:=String(StrPas(lua_tostring(CheckedState, AIndex)));
 end;
 
 function TLuaStack.ToThread(AIndex: Integer): TLuaState;
 begin
-  Result:=lua_tothread(FState, AIndex);
+  Result:=lua_tothread(CheckedState, AIndex);
 end;
 
 function TLuaStack.ToVariant(AIndex: Integer): Variant;
 begin
-  Result:=luaL_tovariant(FState, AIndex);
+  Result:=luaL_tovariant(CheckedState, AIndex);
 end;
 
 function TLuaStack.Top: Integer;
 begin
-  Result:=lua_gettop(FState);
+  Result:=lua_gettop(CheckedState);
 end;
 
 function TLuaStack.Typ(AIndex: Integer): Integer;
 begin
-  Result:=lua_type(FState, AIndex);
+  Result:=lua_type(CheckedState, AIndex);
 end;
 
 function TLuaStack.TypAsName(AIndex: Integer): String;
 begin
-  Result:=LUA_TYPES[lua_type(FState, AIndex)];
+  Result:=LUA_TYPES[lua_type(CheckedState, AIndex)];
 end;
 
 function TLuaStack.TypName(AIndex: Integer): String;
 begin
-  Result:=String(StrPas(lua_typename(FState, Typ(AIndex))));
+  Result:=String(StrPas(lua_typename(CheckedState, Typ(AIndex))));
 end;
 
 procedure TLuaStack.UnRef(ATable, ARefId: Integer);
 begin
-  luaL_unref(FState, ATable, ARefId);
+  luaL_unref(CheckedState, ATable, ARefId);
 end;
 
 { TLuaArgs }
@@ -5884,6 +6015,7 @@ end;
 
 function TLuaArgs.GetValue(Index: Integer): TLuaValue;
 begin
+  FLua.CheckOwnerThread;
   Result:=nil;
 
   if (Index >= 0) AND (Index < FValues.Count) then
@@ -5894,6 +6026,7 @@ end;
 
 procedure TLuaArgs.Purge(AIndex: Integer);
 begin
+  FLua.CheckOwnerThread;
   if (AIndex >= 0) AND (AIndex < FValues.Count) then
   begin
     try
@@ -5920,6 +6053,7 @@ function TLuaArgs.Check(ATypes: Array of TLuaType; AExactLength: Boolean = True)
 var
   I: Integer;
 begin
+  FLua.CheckOwnerThread;
   Result:=False;
 
   if (AExactLength AND (FCount = Length(ATypes))) OR (NOT AExactLength AND (FCount >= Length(ATypes))) then
@@ -5968,6 +6102,7 @@ end;
 
 procedure TLuaResults.Clear;
 begin
+  FLua.CheckOwnerThread;
   FValues.Clear;
 end;
 
@@ -5997,6 +6132,7 @@ end;
 
 function TLuaResults.GetCount: Integer;
 begin
+  FLua.CheckOwnerThread;
   Result:=FValues.Count;
 end;
 
@@ -6031,8 +6167,12 @@ begin
 end;
 
 procedure TLuaResults.PushNil;
+var
+  Value: TLuaValue;
 begin
-  FValues.Add(TLuaValue.FromValue(FLua, nil));
+  Value:=TLuaValue.Clear(FLua);
+  Value.SetNil;
+  FValues.Add(Value);
 end;
 
 procedure TLuaResults.PushStr(AValue: String);
@@ -6050,11 +6190,5 @@ begin
     PushNil;
   end;
 end;
-
-initialization
-  TLuaInternalCore.GetInstance;
-
-finalization
-  TLuaInternalCore.GetInstance.Free;
 
 end.
