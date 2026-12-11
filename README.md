@@ -231,7 +231,8 @@ Potential next steps: [Docs/roadmap.md](Docs/roadmap.md)
 CI notes:
 
 - A GitHub Actions workflow is provided in [.github/workflows/delphi-ci.yml](.github/workflows/delphi-ci.yml).
-- It targets a self-hosted Windows runner labeled `delphi`.
+- Pushes and pull requests run the Linux64 regression suite with Free Pascal on GitHub-hosted Ubuntu.
+- To enable Win32 and Win64 Delphi checks, register a Windows runner labeled `delphi` and set the repository Actions variable `DELPHI_RUNNER_ENABLED` to `true`.
 - Windows-native CI helper scripts live in [ci/windows-build.ps1](ci/windows-build.ps1) and [ci/windows-test.ps1](ci/windows-test.ps1).
 
 ## License

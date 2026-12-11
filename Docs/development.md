@@ -80,7 +80,11 @@ The remaining platform/compiler branches are intentionally concentrated in compa
 
 The repository now includes a GitHub Actions workflow at [.github/workflows/delphi-ci.yml](../.github/workflows/delphi-ci.yml).
 
-Runner expectations:
+The Linux64 regression suite runs with Free Pascal on GitHub-hosted Ubuntu for pushes and pull requests.
+
+To enable the Windows jobs, set the repository Actions variable `DELPHI_RUNNER_ENABLED` to `true` once the runner is online. Clear it if the runner is retired. Windows jobs run on pushes, manual dispatches, and pull requests originating in this repository.
+
+Windows runner requirements:
 
 - Windows machine
 - GitHub self-hosted runner
@@ -93,7 +97,7 @@ Windows-native helpers:
 - [ci/windows-build.ps1](../ci/windows-build.ps1)
 - [ci/windows-test.ps1](../ci/windows-test.ps1)
 
-The workflow runs:
+The Windows jobs run:
 
 - regression tests for `Win32`
 - regression tests for `Win64`

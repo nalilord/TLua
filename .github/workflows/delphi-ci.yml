@@ -5,8 +5,25 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  linux:
+    name: Linux64 (FPC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Free Pascal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fp-compiler fp-units-fcl
+      - name: Run Regression Suite
+        run: ./test.sh Tests/TLuaTests.dpr Linux64
+
   build-and-test:
+    if: vars.DELPHI_RUNNER_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: ${{ matrix.platform }}
     runs-on:
       - self-hosted
