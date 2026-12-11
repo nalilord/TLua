@@ -47,7 +47,7 @@ In this mode:
 Static-source layout:
 
 - `StaticLua/minilua/minilua.c` is the local wrapper used to build the Win64 object.
-- `StaticLua/minilua/minilua.h` is the project-owned Lua 5.5.0 single-header bundle.
+- `StaticLua/minilua/minilua.h` is the project-owned Lua 5.5.1 single-header bundle.
 - `rebuild-win64-minilua.sh` still accepts `MINILUA_HEADER` for explicit experiments, but the repo baseline is now just `minilua.h`.
 
 ## Runtime Layout

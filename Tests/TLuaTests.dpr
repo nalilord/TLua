@@ -443,6 +443,8 @@ var
 begin
   LuaState:=TLua.Create;
   try
+    AssertTrue(LuaState.ExecuteText('assert(table.concat("") == "")'), 'The Lua runtime should accept strings with their built-in length in table.concat.');
+
     LuaState.Globals['answer']:=41;
     AssertEqual(41, VarAsType(LuaState.Globals['answer'], varInt64), 'Initial global round-trip failed.');
 

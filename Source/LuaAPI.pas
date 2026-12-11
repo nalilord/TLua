@@ -8,7 +8,7 @@
  *               Egor Skriptunoff  (update to Lua 5.2.1 for FreePascal)       *
  *               Vladimir Klimov   (Delphi compatibility)                     *
  *               Malcome@Japan     (update to Lua 5.4.0 for FreePascal)       *
- *               TLua project      (update to Lua 5.5.0 for Delphi)           *
+ *               TLua project      (update to Lua 5.5.1 for Delphi)           *
  *                                                                            *
  *  Description: Basic Lua library                                            *
  *               Lua auxiliary library                                        *
@@ -70,7 +70,7 @@
 *)
 (*
 ** Updated to Lua 5.4.0 by Malcome@Japan
-** Updated to Lua 5.5.0 by the TLua project
+** Updated to Lua 5.5.1 by the TLua project
 ** Notes:
 **    - Only tested with FPC (FreePascal Compiler)
 **    - Needs Delphi with Int64 supported.
@@ -126,12 +126,12 @@ const
 const
    LUA_VERSION_MAJOR   = '5';
    LUA_VERSION_MINOR   = '5';
-   LUA_VERSION_RELEASE = '0';
+   LUA_VERSION_RELEASE = '1';
    LUA_VERSION_NUM     = 505;
-   LUA_VERSION_RELEASE_NUM = LUA_VERSION_NUM * 100 + 0;
+   LUA_VERSION_RELEASE_NUM = LUA_VERSION_NUM * 100 + 1;
    LUA_VERSION_        = 'Lua ' + LUA_VERSION_MAJOR + '.' + LUA_VERSION_MINOR; // LUA_VERSION was suffixed by '_' for avoiding name collision
    LUA_RELEASE         = LUA_VERSION_ + '.' + LUA_VERSION_RELEASE;
-   LUA_COPYRIGHT       = LUA_RELEASE + '  Copyright (C) 1994-2025 Lua.org, PUC-Rio';
+   LUA_COPYRIGHT       = LUA_RELEASE + '  Copyright (C) 1994-2026 Lua.org, PUC-Rio';
    LUA_AUTHORS         = 'R. Ierusalimschy, L. H. de Figueiredo, W. Celes';
    LUA_SIGNATURE       = #27'Lua';  // mark for precompiled code '<esc>Lua'
    LUA_MULTRET         = -1;        // option for multiple returns in 'lua_pcall' and 'lua_call'

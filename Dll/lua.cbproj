@@ -119,17 +119,17 @@
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
         <VerInfo_MajorVer>5</VerInfo_MajorVer>
         <VerInfo_MinorVer>5</VerInfo_MinorVer>
-        <VerInfo_Release>0</VerInfo_Release>
-        <VerInfo_Keys>CompanyName=PUC-Rio;FileDescription=Lua DLL;FileVersion=5.5.0.0;InternalName=lua.dll;LegalCopyright=Copyright (C) 1994-2025 Lua.org, PUC-Rio;OriginalFilename=lua55.dll;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=Lua - A Scripting Language;ProductVersion=5.5.0.0</VerInfo_Keys>
+        <VerInfo_Release>1</VerInfo_Release>
+        <VerInfo_Keys>CompanyName=PUC-Rio;FileDescription=Lua DLL;FileVersion=5.5.1.0;InternalName=lua.dll;LegalCopyright=Copyright (C) 1994-2026 Lua.org, PUC-Rio;OriginalFilename=lua55.dll;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=Lua - A Scripting Language;ProductVersion=5.5.1.0</VerInfo_Keys>
         <Manifest_File>(None)</Manifest_File>
         <AppDPIAwarenessMode>none</AppDPIAwarenessMode>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64)'!=''">
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
         <VerInfo_MajorVer>5</VerInfo_MajorVer>
-        <VerInfo_Keys>CompanyName=PUC-Rio;FileDescription=Lua DLL (x64);FileVersion=5.5.0.0;InternalName=lua.dll;LegalCopyright=Copyright (C) 1994-2025 Lua.org, PUC-Rio;OriginalFilename=lua55_64.dll;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=Lua - A Scripting Language;ProductVersion=5.5.0.0</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=PUC-Rio;FileDescription=Lua DLL (x64);FileVersion=5.5.1.0;InternalName=lua.dll;LegalCopyright=Copyright (C) 1994-2026 Lua.org, PUC-Rio;OriginalFilename=lua55_64.dll;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=Lua - A Scripting Language;ProductVersion=5.5.1.0</VerInfo_Keys>
         <VerInfo_MinorVer>5</VerInfo_MinorVer>
-        <VerInfo_Release>0</VerInfo_Release>
+        <VerInfo_Release>1</VerInfo_Release>
         <Manifest_File>(None)</Manifest_File>
         <AppDPIAwarenessMode>none</AppDPIAwarenessMode>
     </PropertyGroup>

@@ -10,13 +10,13 @@ This directory contains the project-owned Win64 static-link integration for Lua.
 
 ## Header Selection
 
-The default build uses `minilua.h`, which now contains the project-owned Lua 5.5.0 single-header bundle.
+The default build uses `minilua.h`, which now contains the project-owned Lua 5.5.1 single-header bundle.
 
 `rebuild-win64-minilua.sh` still accepts `MINILUA_HEADER` if you want to point it at a different compatible header explicitly, but the repository baseline is `minilua.h`.
 
 Current status:
 
-- `minilua.h` is the tested Lua 5.5.0 default.
+- `minilua.h` is the tested Lua 5.5.1 default.
 - The Win64 static path passes the same `TLua` regression suite used for the DLL-backed build.
 
 ## Dependency Model

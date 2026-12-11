@@ -1,6 +1,6 @@
 # TLua
 
-`TLua` is a Delphi wrapper around Lua 5.5.0. It provides a higher-level `TLua` facade over the raw Lua C API and includes helpers for values, tables, functions, threads, libraries, and Delphi class binding.
+`TLua` is a Delphi wrapper around Lua 5.5.1. It provides a higher-level `TLua` facade over the raw Lua C API and includes helpers for values, tables, functions, threads, libraries, and Delphi class binding.
 
 This repository now includes:
 
@@ -14,7 +14,7 @@ This repository now includes:
 - `Demo/` - VCL sample application
 - `Tests/` - console regression project
 - `Benchmarks/` - console benchmark project
-- `Dll/` - Lua 5.5.0 C sources / DLL build assets
+- `Dll/` - Lua 5.5.1 C sources / DLL build assets
 - `Runtime/` - canonical Lua runtime libraries used by the scripts
 - `Bin/` - platform-specific build output folders
 
@@ -218,7 +218,7 @@ Static-link note:
 - `Source/LuaAPI.pas` supports `{$DEFINE LUA_STATIC}` for Win64 builds.
 - In that mode the raw Lua API resolves against the statically linked object built from `StaticLua/minilua/minilua.c`.
 - The shell scripts rebuild that object automatically when `DELPHI_DEFINES=LUA_STATIC` is set for a `Win64` build.
-- `StaticLua/minilua/minilua.h` is now the project-owned Lua 5.5.0 header used by the static build.
+- `StaticLua/minilua/minilua.h` is now the project-owned Lua 5.5.1 header used by the static build.
 - The current Win64 static path depends on `ucrtbase.dll`, but no longer on `lua55_64.dll`.
 - On Windows 10 and Windows 11, `ucrtbase.dll` is normally present as part of the OS runtime rather than an extra Lua-specific dependency.
 
